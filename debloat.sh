@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
 WORKDIR="${WORKDIR:-$(pwd)/work}"
 DEV_DIR="${DEV_DIR:-$(pwd)/devices/lucky08}"
@@ -15,7 +15,7 @@ debloat_apps=()
 debloat_paths=()
 if [[ -f "$DEBLOAT_LIST" ]]; then
     while IFS= read -r line || [[ -n "$line" ]]; do
-        line=$(echo "$line" | tr -d '\r' | xargs)
+        line=$(printf '%s' "$line" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
         [[ -z "$line" || "$line" == \#* ]] && continue
         if [[ "$line" == */* ]]; then
             debloat_paths+=("$line")
@@ -63,7 +63,7 @@ if (( ${#search_roots[@]} > 0 && ${#debloat_apps[@]} > 0 )); then
     app_dirs=()
     while IFS= read -r -d '' app_dir; do
         app_dirs+=("$app_dir")
-    done < <(find "${search_roots[@]}" "${find_args[@]}")
+    done < <(sudo find "${search_roots[@]}" "${find_args[@]}" || true)
 
     for app_dir in "${app_dirs[@]}"; do
         [[ -d "$app_dir" ]] || continue

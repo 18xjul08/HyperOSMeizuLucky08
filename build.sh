@@ -1,0 +1,608 @@
+#!/bin/bash
+set -euo pipefail
+
+BASE_URL="${1:-}"
+PORT_URL="${2:-}"
+
+if [ -z "$BASE_URL" ] || [ -z "$PORT_URL" ]; then
+    echo "Cách dùng: $0 <BASE_ROM_URL> <PORT_ROM_URL>"
+    exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORKDIR="$SCRIPT_DIR/work"
+BIN_DIR="$SCRIPT_DIR/bin"
+SCRIPTS_DIR="$SCRIPT_DIR/scripts"
+DEV_DIR="$SCRIPT_DIR/devices/lucky08"
+OUT_DIR="$SCRIPT_DIR/out"
+
+ENABLE_DEBLOAT="${ENABLE_DEBLOAT:-false}"
+ENABLE_DEBUG_PROPS="${ENABLE_DEBUG_PROPS:-false}"
+PAYLOAD_COMPRESSION="${PAYLOAD_COMPRESSION:-xz}"
+PAYLOAD_XZ_PRESET="${PAYLOAD_XZ_PRESET:-2}"
+DEVICE_NAME="${DEVICE_NAME:-Lucky08}"
+DEVICE_CODENAME="${DEVICE_CODENAME:-lucky08}"
+
+chmod +x \
+    "$SCRIPT_DIR/setup_tools.sh" \
+    "$SCRIPT_DIR/debloat.sh" \
+    "$SCRIPT_DIR/upload.sh" \
+    "$SCRIPT_DIR/uploadROM.sh" \
+    "$SCRIPTS_DIR/build_payload.py" \
+    "$SCRIPTS_DIR/patch_rom.py" 2>/dev/null || true
+
+echo "=== [0/8] Kiểm tra & tự động tải bộ công cụ (bin/) ==="
+bash "$SCRIPT_DIR/setup_tools.sh"
+
+chmod +x "$BIN_DIR"/* 2>/dev/null || true
+chmod -x "$BIN_DIR/update_metadata.proto" "$BIN_DIR/update_metadata_pb2.py" "$BIN_DIR/.gitkeep" 2>/dev/null || true
+
+rm -rf "$WORKDIR" "$OUT_DIR"/*.zip "$DEV_DIR/extracted"
+mkdir -p \
+    "$WORKDIR"/{base,base_fs,port,build,repack,payload_work,mnt} \
+    "$OUT_DIR" \
+    "$DEV_DIR"/{overlay,fixes,extracted/overlay,extracted/vintf,extracted/displayconfig}
+
+# Nạp cấu hình hiện có (nếu người dùng có đặt LCD_DENSITY hoặc thông số riêng)
+if [ -f "$DEV_DIR/config.env" ]; then
+    # shellcheck disable=SC1090
+    source "$DEV_DIR/config.env"
+fi
+
+show_disk() {
+    echo "--- Dung lượng ổ đĩa hiện tại ---"
+    df -h "$SCRIPT_DIR" | tail -n +1
+}
+
+verify_zip_file() {
+    local FILE="$1"
+    if [ ! -s "$FILE" ]; then
+        echo "LỖI: File tải về bị rỗng: $FILE"
+        exit 1
+    fi
+    if ! python3 - "$FILE" <<'PYEOF'
+import sys, zipfile
+p = sys.argv[1]
+with open(p, "rb") as f:
+    magic = f.read(4)
+if magic[:2] != b"PK" or not zipfile.is_zipfile(p):
+    with open(p, "rb") as f:
+        head = f.read(200).decode("utf-8", errors="replace")
+    sys.stderr.write(f"LỖI: File '{p}' không phải file ZIP hợp lệ! (Header: {head!r})\n")
+    sys.exit(1)
+PYEOF
+    then
+        exit 1
+    fi
+}
+
+download_rom() {
+    local URL="$1"
+    local DEST="$2"
+    local DIR
+    local FILE
+    DIR="$(dirname "$DEST")"
+    FILE="$(basename "$DEST")"
+
+    URL=$(printf '%s' "$URL" | sed 's/^Https:/https:/i; s/^Http:/http:/i')
+    rm -f "$DEST" "${DEST}.aria2"
+
+    if [[ "$URL" == *"drive.google.com"* ]]; then
+        echo "-> Phát hiện link Google Drive..."
+        gdown --fuzzy "$URL" -O "$DEST"
+    elif [[ "$URL" == *"pixeldrain.com/u/"* ]]; then
+        echo "-> Phát hiện link Pixeldrain..."
+        local ID="${URL##*/u/}"
+        ID="${ID%%\?*}"
+        aria2c -x16 -s16 -k1M --max-tries=5 --retry-wait=3 --allow-overwrite=true \
+            -d "$DIR" -o "$FILE" "https://pixeldrain.com/api/file/$ID" \
+            || curl -fsSL --retry 3 -o "$DEST" "https://pixeldrain.com/api/file/$ID"
+    else
+        echo "-> Đang giải mã và tải Direct/Redirect Link..."
+        local REAL_URL=""
+        REAL_URL=$(curl -sL -A "Mozilla/5.0" --max-time 30 --range 0-0 -o /dev/null -w '%{url_effective}' "$URL" || true)
+        if [ -z "$REAL_URL" ]; then
+            REAL_URL="$URL"
+        fi
+        echo "   Direct URL: $REAL_URL"
+        if ! aria2c -x16 -s16 -k1M --max-tries=5 --retry-wait=3 --allow-overwrite=true \
+            -U "Mozilla/5.0" -d "$DIR" -o "$FILE" "$REAL_URL"; then
+            echo "   aria2c 16 luồng thất bại, thử lại với 4 luồng..."
+            rm -f "$DEST" "${DEST}.aria2"
+            if ! aria2c -x4 -s4 -k1M --max-tries=5 --retry-wait=3 --allow-overwrite=true \
+                -U "Mozilla/5.0" -d "$DIR" -o "$FILE" "$REAL_URL"; then
+                echo "   aria2c thất bại, fallback sang curl..."
+                rm -f "$DEST" "${DEST}.aria2"
+                curl -fL --retry 3 -A "Mozilla/5.0" -o "$DEST" "$URL"
+            fi
+        fi
+    fi
+
+    verify_zip_file "$DEST"
+    echo "   Tải xong $(basename "$DEST"): $(du -h "$DEST" | cut -f1) | MD5: $(md5sum "$DEST" | cut -d' ' -f1)"
+}
+
+detect_img_fs() {
+    local IMG="$1"
+    python3 - "$IMG" <<'PYEOF'
+import sys
+p = sys.argv[1]
+with open(p, "rb") as f:
+    h4 = f.read(4)
+    if h4 == b"\x3a\xff\x26\xed":
+        print("sparse")
+        sys.exit(0)
+    f.seek(1024)
+    erofs_magic = f.read(4)
+    if erofs_magic == b"\xe2\xe1\xf5\xe0":
+        print("erofs")
+        sys.exit(0)
+    f.seek(1080)
+    ext_magic = f.read(2)
+    if ext_magic == b"\x53\xef":
+        print("ext4")
+        sys.exit(0)
+print("unknown")
+PYEOF
+}
+
+extract_partition_img() {
+    local IMG="$1"
+    local OUT_ROOT="$2"
+    local PART_NAME
+    PART_NAME="$(basename "$IMG" .img)"
+
+    local FS_TYPE
+    FS_TYPE=$(detect_img_fs "$IMG")
+    if [ "$FS_TYPE" = "sparse" ]; then
+        echo "   Chuyển sparse image ${PART_NAME}.img -> raw..."
+        "$BIN_DIR/simg2img" "$IMG" "${IMG}.raw"
+        mv -f "${IMG}.raw" "$IMG"
+        FS_TYPE=$(detect_img_fs "$IMG")
+    fi
+
+    echo "   Giải nén ${PART_NAME}.img (fs=$FS_TYPE) -> $OUT_ROOT"
+    if [ "$FS_TYPE" = "erofs" ]; then
+        sudo "$BIN_DIR/extract.erofs" -i "$IMG" -x -o "$OUT_ROOT"
+    elif [ "$FS_TYPE" = "ext4" ]; then
+        local MNT="$WORKDIR/mnt/$PART_NAME"
+        mkdir -p "$MNT" "$OUT_ROOT/$PART_NAME"
+        sudo mount -t ext4 -o loop,ro "$IMG" "$MNT"
+        sudo cp -a "$MNT/." "$OUT_ROOT/$PART_NAME/"
+        sudo umount "$MNT"
+        rmdir "$MNT" 2>/dev/null || true
+    else
+        echo "   CẢNH BÁO: Không nhận diện được filesystem của ${PART_NAME}.img ($FS_TYPE), thử extract.erofs..."
+        sudo "$BIN_DIR/extract.erofs" -i "$IMG" -x -o "$OUT_ROOT" || true
+    fi
+}
+
+detect_stock_erofs_comp() {
+    local COMP="lz4hc,9"
+    if [ -x "$BIN_DIR/dump.erofs" ]; then
+        for probe in "$WORKDIR/base/system.img" "$WORKDIR/base/product.img" "$WORKDIR/base/vendor.img"; do
+            if [ -f "$probe" ] && [ "$(detect_img_fs "$probe")" = "erofs" ]; then
+                local OUT
+                OUT=$("$BIN_DIR/dump.erofs" "$probe" 2>/dev/null || true)
+                if echo "$OUT" | grep -qi "zstd"; then
+                    COMP="zstd"
+                    break
+                elif echo "$OUT" | grep -qi "lzma"; then
+                    COMP="lzma"
+                    break
+                elif echo "$OUT" | grep -qi "lz4hc"; then
+                    COMP="lz4hc,9"
+                    break
+                elif echo "$OUT" | grep -qi "lz4"; then
+                    COMP="lz4hc,9"
+                    break
+                fi
+            fi
+        done
+    fi
+    echo "$COMP"
+}
+
+get_prop_safe() {
+    local FILE="$1"
+    local KEY="$2"
+    if [ -f "$FILE" ]; then
+        grep -m1 "^${KEY}=" "$FILE" 2>/dev/null | cut -d'=' -f2- | tr -d '\r' || true
+    fi
+}
+
+show_disk
+
+echo "=== [1/8] Tải & phân tích Base ROM (Flyme Lucky 08) ==="
+download_rom "$BASE_URL" "$WORKDIR/base.zip"
+python3 "$SCRIPTS_DIR/build_payload.py" inspect \
+    --input "$WORKDIR/base.zip" \
+    --proto-dir "$BIN_DIR" \
+    --out-json "$WORKDIR/base_payload_info.json"
+
+# Đọc danh sách phân vùng & thông số dynamic partition từ Base ROM
+eval "$(python3 - "$WORKDIR/base_payload_info.json" <<'PYEOF'
+import json, sys, shlex
+
+info = json.load(open(sys.argv[1], encoding="utf-8"))
+has_payload = "true" if info.get("has_payload") else "false"
+has_br = "true" if info.get("has_new_dat_br") else "false"
+avail = [p["name"] for p in info.get("partitions", [])]
+avail_set = set(avail)
+
+dpm = info.get("dynamic_partition_metadata") or {}
+groups = dpm.get("groups") or []
+dyn_parts = []
+for g in groups:
+    for pn in g.get("partition_names", []):
+        if pn not in dyn_parts:
+            dyn_parts.append(pn)
+
+if not dyn_parts:
+    dyn_parts = [p for p in ("system", "system_ext", "product", "vendor", "odm", "vendor_dlkm", "odm_dlkm", "system_dlkm") if p in avail_set]
+
+group_name = groups[0]["name"] if groups else info.get("dp_info_txt", {}).get("super_partition_groups", "qti_dynamic_partitions")
+group_size = str(groups[0]["size"]) if groups else info.get("dp_info_txt", {}).get(f"super_{group_name}_group_size", "0")
+pre_device = (info.get("ota_metadata") or {}).get("pre-device", "lucky08")
+
+# Chỉ bung các phân vùng động cần thiết + boot/vbmeta (KHÔNG đụng tới firmware xbl/abl/tz/modem/dsp và bỏ qua base system.img để tiết kiệm 3-4GB đĩa)
+boot_avb = ["boot", "init_boot", "vendor_boot", "dtbo", "vbmeta", "vbmeta_system", "vbmeta_vendor"]
+want = []
+for p in [x for x in dyn_parts if x != "system"] + ["system_ext", "product", "vendor", "odm", "vendor_dlkm", "odm_dlkm", "system_dlkm"] + boot_avb:
+    if p in avail_set and p not in want:
+        want.append(p)
+
+# Các phân vùng động cần giữ nguyên từ Stock Flyme (tất cả trừ system, system_ext, product)
+stock_keep_dyn = [p for p in dyn_parts if p not in ("system", "system_ext", "product") and p in avail_set]
+if not stock_keep_dyn:
+    stock_keep_dyn = [p for p in ("vendor", "odm", "vendor_dlkm", "odm_dlkm", "system_dlkm") if p in avail_set]
+
+stock_boot_keep = [p for p in ("boot", "init_boot", "vendor_boot", "dtbo") if p in avail_set]
+stock_vbmeta_keep = [p for p in ("vbmeta", "vbmeta_system", "vbmeta_vendor") if p in avail_set]
+
+print(f"BASE_HAS_PAYLOAD={shlex.quote(has_payload)}")
+print(f"BASE_HAS_NEW_DAT_BR={shlex.quote(has_br)}")
+print(f"BASE_GROUP_NAME={shlex.quote(group_name)}")
+print(f"BASE_GROUP_SIZE={shlex.quote(group_size)}")
+print(f"BASE_PRE_DEVICE={shlex.quote(pre_device)}")
+print(f"BASE_DUMP_LIST={shlex.quote(','.join(want))}")
+print(f"STOCK_KEEP_DYN={shlex.quote(' '.join(stock_keep_dyn))}")
+print(f"STOCK_BOOT_KEEP={shlex.quote(' '.join(stock_boot_keep))}")
+print(f"STOCK_VBMETA_KEEP={shlex.quote(' '.join(stock_vbmeta_keep))}")
+PYEOF
+)"
+
+if [ "$BASE_HAS_PAYLOAD" = "true" ]; then
+    echo "-> Bung các phân vùng cần thiết từ Flyme payload.bin: $BASE_DUMP_LIST"
+    "$BIN_DIR/payload-dumper-go" -p "$BASE_DUMP_LIST" -o "$WORKDIR/base" "$WORKDIR/base.zip"
+elif [ "$BASE_HAS_NEW_DAT_BR" = "true" ]; then
+    echo "-> Phát hiện định dạng *.new.dat.br trong Flyme zip, giải nén qua brotli + sdat2img..."
+    mkdir -p "$WORKDIR/base_br"
+    unzip -qo "$WORKDIR/base.zip" -d "$WORKDIR/base_br"
+    for br in "$WORKDIR/base_br"/*.new.dat.br; do
+        [ -f "$br" ] || continue
+        part=$(basename "$br" .new.dat.br)
+        brotli -d "$br" -o "$WORKDIR/base_br/${part}.new.dat"
+        rm -f "$br"
+        python3 "$BIN_DIR/sdat2img.py" \
+            "$WORKDIR/base_br/${part}.transfer.list" \
+            "$WORKDIR/base_br/${part}.new.dat" \
+            "$WORKDIR/base/${part}.img"
+        rm -f "$WORKDIR/base_br/${part}.new.dat"
+    done
+    for img in boot init_boot vendor_boot dtbo vbmeta vbmeta_system vbmeta_vendor; do
+        FOUND=$(find "$WORKDIR/base_br" -maxdepth 2 -type f -name "${img}.img" | head -n 1 || true)
+        [ -n "$FOUND" ] && mv -f "$FOUND" "$WORKDIR/base/${img}.img"
+    done
+    rm -rf "$WORKDIR/base_br"
+    STOCK_KEEP_DYN=""
+    for p in vendor odm vendor_dlkm odm_dlkm system_dlkm; do
+        [ -f "$WORKDIR/base/${p}.img" ] && STOCK_KEEP_DYN="$STOCK_KEEP_DYN $p"
+    done
+    STOCK_BOOT_KEEP=""
+    for p in boot init_boot vendor_boot dtbo; do
+        [ -f "$WORKDIR/base/${p}.img" ] && STOCK_BOOT_KEEP="$STOCK_BOOT_KEEP $p"
+    done
+    STOCK_VBMETA_KEEP=""
+    for p in vbmeta vbmeta_system vbmeta_vendor; do
+        [ -f "$WORKDIR/base/${p}.img" ] && STOCK_VBMETA_KEEP="$STOCK_VBMETA_KEEP $p"
+    done
+else
+    echo "LỖI: File Base ROM Flyme không chứa payload.bin hay *.new.dat.br!"
+    unzip -l "$WORKDIR/base.zip" | head -n 50
+    exit 1
+fi
+rm -f "$WORKDIR/base.zip"
+
+echo "=== [2/8] Trích xuất thông số phần cứng, Kernel, Overlay & VNDK từ Stock Flyme ==="
+EROFS_COMP=$(detect_stock_erofs_comp)
+echo "-> Thuật toán nén EROFS tương thích với Stock: $EROFS_COMP"
+
+STOCK_KERNEL_VERSION="unknown"
+if [ -f "$WORKDIR/base/boot.img" ]; then
+    mkdir -p "$WORKDIR/boot_inspect"
+    if (cd "$WORKDIR/boot_inspect" && "$BIN_DIR/magiskboot" unpack "$WORKDIR/base/boot.img" >/dev/null 2>&1); then
+        if [ -f "$WORKDIR/boot_inspect/kernel" ]; then
+            STOCK_KERNEL_VERSION=$(strings "$WORKDIR/boot_inspect/kernel" | grep -m1 "Linux version" || echo "unknown")
+        fi
+    fi
+    rm -rf "$WORKDIR/boot_inspect"
+fi
+echo "-> Stock Kernel: $STOCK_KERNEL_VERSION"
+
+for part in vendor odm product system_ext; do
+    if [ -f "$WORKDIR/base/${part}.img" ]; then
+        extract_partition_img "$WORKDIR/base/${part}.img" "$WORKDIR/base_fs"
+    fi
+done
+
+VENDOR_PROP="$WORKDIR/base_fs/vendor/build.prop"
+VENDOR_API_LEVEL="$(get_prop_safe "$VENDOR_PROP" "ro.vendor.api_level")"
+BOARD_API_LEVEL="$(get_prop_safe "$VENDOR_PROP" "ro.board.api_level")"
+VENDOR_ANDROID_VERSION="$(get_prop_safe "$VENDOR_PROP" "ro.vendor.build.version.release")"
+VENDOR_VNDK_VERSION="$(get_prop_safe "$VENDOR_PROP" "ro.vndk.version")"
+BOARD_PLATFORM="$(get_prop_safe "$VENDOR_PROP" "ro.board.platform")"
+
+# Cập nhật config.env (tự động, xuất ra Artifact để theo dõi)
+cat <<EOF > "$DEV_DIR/config.env"
+# Tự động trích xuất từ Base ROM Flyme
+DEVICE_CODENAME="${DEVICE_CODENAME}"
+BASE_PRE_DEVICE="${BASE_PRE_DEVICE:-lucky08}"
+BOARD_PLATFORM="${BOARD_PLATFORM:-unknown}"
+STOCK_KERNEL_VERSION="${STOCK_KERNEL_VERSION}"
+VENDOR_ANDROID_VERSION="${VENDOR_ANDROID_VERSION:-unknown}"
+VENDOR_API_LEVEL="${VENDOR_API_LEVEL:-unknown}"
+BOARD_API_LEVEL="${BOARD_API_LEVEL:-unknown}"
+VENDOR_VNDK_VERSION="${VENDOR_VNDK_VERSION:-none}"
+EROFS_COMP="${EROFS_COMP}"
+
+GROUP_NAME="${BASE_GROUP_NAME:-qti_dynamic_partitions}"
+GROUP_SIZE="${BASE_GROUP_SIZE:-0}"
+LCD_DENSITY="${LCD_DENSITY:-}"
+EOF
+echo "--- Nội dung config.env ---"
+cat "$DEV_DIR/config.env"
+
+# Trích xuất Overlay phần cứng, DisplayConfig và VINTF của Stock vào extracted/ (KHÔNG ghi đè file người dùng tự chỉnh)
+for dir in "$WORKDIR/base_fs/product/overlay" "$WORKDIR/base_fs/system_ext/overlay"; do
+    if [ -d "$dir" ]; then
+        find "$dir" -maxdepth 2 -type f -name "*.apk" 2>/dev/null \
+            | grep -iE "framework|display|cutout|power|systemui|wifi|settings|notch|device" \
+            | xargs -r -I {} sudo cp -f {} "$DEV_DIR/extracted/overlay/" || true
+    fi
+done
+if [ -d "$WORKDIR/base_fs/product/etc/displayconfig" ]; then
+    sudo cp -a "$WORKDIR/base_fs/product/etc/displayconfig/." "$DEV_DIR/extracted/displayconfig/" 2>/dev/null || true
+fi
+for vsub in vendor odm system_ext product; do
+    if [ -d "$WORKDIR/base_fs/${vsub}/etc/vintf" ]; then
+        mkdir -p "$DEV_DIR/extracted/vintf/$vsub"
+        sudo cp -a "$WORKDIR/base_fs/${vsub}/etc/vintf/." "$DEV_DIR/extracted/vintf/$vsub/" 2>/dev/null || true
+    fi
+done
+sudo chown -R "$(id -u):$(id -g)" "$DEV_DIR/extracted" 2>/dev/null || true
+
+# Giải phóng ngay các image stock không cần đóng vào payload (system/product/system_ext lấy từ donor)
+rm -f "$WORKDIR/base/system.img" "$WORKDIR/base/product.img" "$WORKDIR/base/system_ext.img"
+sudo rm -rf "$WORKDIR/base_fs/product"
+show_disk
+
+echo "=== [3/8] Tải, kiểm tra & bung Port ROM (HyperOS Donor) ==="
+download_rom "$PORT_URL" "$WORKDIR/port.zip"
+python3 "$SCRIPTS_DIR/build_payload.py" inspect \
+    --input "$WORKDIR/port.zip" \
+    --proto-dir "$BIN_DIR" \
+    --out-json "$WORKDIR/port_payload_info.json"
+
+PORT_DUMP_LIST=$(python3 - "$WORKDIR/port_payload_info.json" <<'PYEOF'
+import json, sys
+info = json.load(open(sys.argv[1], encoding="utf-8"))
+avail = {p["name"] for p in info.get("partitions", [])}
+want = [p for p in ("system", "system_ext", "product", "mi_ext") if p in avail]
+if not want:
+    sys.stderr.write("LỖI: Port ROM không chứa system/system_ext/product!\n")
+    sys.exit(1)
+print(",".join(want))
+PYEOF
+)
+echo "-> Bung phân vùng Donor từ HyperOS payload.bin: $PORT_DUMP_LIST"
+"$BIN_DIR/payload-dumper-go" -p "$PORT_DUMP_LIST" -o "$WORKDIR/port" "$WORKDIR/port.zip"
+rm -f "$WORKDIR/port.zip"
+
+for part in system system_ext product mi_ext; do
+    if [ -f "$WORKDIR/port/${part}.img" ]; then
+        extract_partition_img "$WORKDIR/port/${part}.img" "$WORKDIR/build"
+        rm -f "$WORKDIR/port/${part}.img"
+    fi
+done
+show_disk
+
+echo "=== [4/8] Nhận diện phiên bản HyperOS & đối chiếu tương thích ==="
+sudo python3 "$SCRIPTS_DIR/patch_rom.py" detect-version \
+    --build-dir "$WORKDIR/build" \
+    --port-info "$WORKDIR/port_payload_info.json" \
+    --port-url "$PORT_URL" \
+    --out-env "$WORKDIR/port_meta.env"
+sudo chown "$(id -u):$(id -g)" "$WORKDIR/port_meta.env"
+# shellcheck disable=SC1090
+source "$WORKDIR/port_meta.env"
+
+sudo python3 "$SCRIPTS_DIR/patch_rom.py" compat-check \
+    --stock-fs "$WORKDIR/base_fs" \
+    --build-dir "$WORKDIR/build" \
+    --kernel-version "$STOCK_KERNEL_VERSION" \
+    --erofs-comp "$EROFS_COMP" \
+    --out-report "$DEV_DIR/compat_report.txt"
+sudo chown "$(id -u):$(id -g)" "$DEV_DIR/compat_report.txt"
+
+echo "=== [5/8] Chỉnh sửa ROM (mi_ext, gỡ Updater, vá VNDK, Overlay & Fixes) ==="
+# 5a. Gộp mi_ext vào product và system_ext (bao gồm fs_config, file_contexts & build.prop)
+if [ -d "$WORKDIR/build/mi_ext" ]; then
+    if [ -d "$WORKDIR/build/mi_ext/product" ]; then
+        sudo cp -a "$WORKDIR/build/mi_ext/product/." "$WORKDIR/build/product/"
+    fi
+    if [ -d "$WORKDIR/build/mi_ext/system_ext" ]; then
+        sudo cp -a "$WORKDIR/build/mi_ext/system_ext/." "$WORKDIR/build/system_ext/"
+    fi
+    sudo python3 "$SCRIPTS_DIR/patch_rom.py" merge-mi-ext --build-dir "$WORKDIR/build"
+    sudo rm -rf "$WORKDIR/build/mi_ext"
+fi
+
+# 5b. BẮT BUỘC: Gỡ đúng gói com.android.updater của HyperOS (tránh máy tự tải OTA của garnet)
+sudo python3 "$SCRIPTS_DIR/patch_rom.py" remove-updater --build-dir "$WORKDIR/build"
+
+# 5c. Vá VNDK APEX & VINTF manifest nếu Vendor cần VNDK 33/34
+sudo python3 "$SCRIPTS_DIR/patch_rom.py" patch-vndk \
+    --stock-fs "$WORKDIR/base_fs" \
+    --build-dir "$WORKDIR/build" \
+    --vndk-version "$VENDOR_VNDK_VERSION" \
+    --vendor-api "$VENDOR_API_LEVEL"
+
+# Dọn sạch base_fs sau khi xong compat-check và patch-vndk để giải phóng dung lượng
+sudo rm -rf "$WORKDIR/base_fs"
+
+# 5d. Áp dụng build.prop (LCD density nếu cấu hình + debug props nếu bật)
+PROP_ARGS=(--build-dir "$WORKDIR/build")
+[ -n "${LCD_DENSITY:-}" ] && PROP_ARGS+=(--lcd-density "$LCD_DENSITY")
+[ "$ENABLE_DEBUG_PROPS" = "true" ] && PROP_ARGS+=(--debug-props)
+sudo python3 "$SCRIPTS_DIR/patch_rom.py" apply-props "${PROP_ARGS[@]}"
+
+# 5e. Áp dụng Overlay phần cứng (extracted trước, overlay người dùng tùy chỉnh ghi đè sau)
+sudo mkdir -p "$WORKDIR/build/product/overlay"
+if [ -d "$DEV_DIR/extracted/overlay" ]; then
+    sudo find "$DEV_DIR/extracted/overlay" -maxdepth 2 -type f -name "*.apk" \
+        -exec cp -f {} "$WORKDIR/build/product/overlay/" \;
+fi
+if [ -d "$DEV_DIR/overlay" ]; then
+    sudo find "$DEV_DIR/overlay" -maxdepth 2 -type f -name "*.apk" \
+        -exec cp -f {} "$WORKDIR/build/product/overlay/" \;
+fi
+
+# 5f. Áp dụng DisplayConfig từ Stock (nếu người dùng chưa cung cấp bản tùy chỉnh trong fixes/)
+if [ -d "$DEV_DIR/extracted/displayconfig" ] && [ -n "$(find "$DEV_DIR/extracted/displayconfig" -type f 2>/dev/null | head -n 1)" ]; then
+    if [ ! -d "$DEV_DIR/fixes/product/etc/displayconfig" ]; then
+        sudo mkdir -p "$WORKDIR/build/product/etc/displayconfig"
+        sudo cp -a "$DEV_DIR/extracted/displayconfig/." "$WORKDIR/build/product/etc/displayconfig/"
+    fi
+fi
+
+# 5g. Áp dụng các bản vá tùy chỉnh của người dùng trong devices/lucky08/fixes/
+if [ -d "$DEV_DIR/fixes" ]; then
+    for sub in system system_ext product; do
+        if [ -d "$DEV_DIR/fixes/$sub" ] && [ -d "$WORKDIR/build/$sub" ]; then
+            sudo cp -a "$DEV_DIR/fixes/$sub/." "$WORKDIR/build/$sub/"
+        fi
+    done
+fi
+
+# 5h. Debloat (mặc định tắt cho build đầu theo hướng dẫn; bật qua ENABLE_DEBLOAT=true)
+if [ "$ENABLE_DEBLOAT" = "true" ]; then
+    WORKDIR="$WORKDIR" DEV_DIR="$DEV_DIR" bash "$SCRIPT_DIR/debloat.sh"
+else
+    echo "-> Bỏ qua debloat (ENABLE_DEBLOAT=false, chỉ đã gỡ com.android.updater)."
+fi
+
+echo "=== [6/8] Đồng bộ fs_config/file_contexts & đóng gói lại EROFS ==="
+for part in system system_ext product; do
+    if [ -d "$WORKDIR/build/$part" ]; then
+        sudo python3 "$SCRIPTS_DIR/patch_rom.py" sync-fs-meta \
+            --build-dir "$WORKDIR/build" \
+            --partition "$part"
+
+        MOUNT_POINT=$(cat "$WORKDIR/build/config/${part}_mount_point")
+        echo "-> Đóng gói ${part}.img (comp=$EROFS_COMP, mount_point=$MOUNT_POINT)..."
+        if ! sudo "$BIN_DIR/mkfs.erofs" -z"$EROFS_COMP" -T 1230768000 \
+            --mount-point="$MOUNT_POINT" \
+            --fs-config-file="$WORKDIR/build/config/${part}_fs_config" \
+            --file-contexts="$WORKDIR/build/config/${part}_file_contexts" \
+            "$WORKDIR/repack/${part}.img" "$WORKDIR/build/$part"; then
+            echo "   CẢNH BÁO: mkfs.erofs với -z$EROFS_COMP thất bại, thử lại với -zlz4hc,9..."
+            sudo "$BIN_DIR/mkfs.erofs" -zlz4hc,9 -T 1230768000 \
+                --mount-point="$MOUNT_POINT" \
+                --fs-config-file="$WORKDIR/build/config/${part}_fs_config" \
+                --file-contexts="$WORKDIR/build/config/${part}_file_contexts" \
+                "$WORKDIR/repack/${part}.img" "$WORKDIR/build/$part"
+        fi
+        sudo chown "$(id -u):$(id -g)" "$WORKDIR/repack/${part}.img"
+        sudo rm -rf "$WORKDIR/build/$part"
+    fi
+done
+sudo rm -rf "$WORKDIR/build"
+show_disk
+
+echo "=== [7/8] Chuẩn bị phân vùng Stock (Vendor/ODM/DLKM/Boot) & vá vbmeta ==="
+PAYLOAD_PARTITIONS=("system" "system_ext" "product")
+
+for part in $STOCK_KEEP_DYN; do
+    if [ -f "$WORKDIR/base/${part}.img" ]; then
+        mv -f "$WORKDIR/base/${part}.img" "$WORKDIR/repack/${part}.img"
+        PAYLOAD_PARTITIONS+=("$part")
+    fi
+done
+
+for part in $STOCK_BOOT_KEEP; do
+    if [ -f "$WORKDIR/base/${part}.img" ]; then
+        mv -f "$WORKDIR/base/${part}.img" "$WORKDIR/repack/${part}.img"
+        PAYLOAD_PARTITIONS+=("$part")
+    fi
+done
+
+# Vá cờ disable-verity & disable-verification (flags |= 3) trực tiếp trên vbmeta stock
+HAVE_VBMETA=false
+for part in $STOCK_VBMETA_KEEP; do
+    if [ -f "$WORKDIR/base/${part}.img" ]; then
+        python3 "$SCRIPTS_DIR/build_payload.py" patch-vbmeta \
+            --input "$WORKDIR/base/${part}.img" \
+            --output "$WORKDIR/repack/${part}.img"
+        PAYLOAD_PARTITIONS+=("$part")
+        [ "$part" = "vbmeta" ] && HAVE_VBMETA=true
+    fi
+done
+if [ "$HAVE_VBMETA" = "false" ]; then
+    echo "-> Không thấy vbmeta.img trong Stock, tạo mới bằng avbtool (--flags 3)..."
+    python3 "$BIN_DIR/avbtool" make_vbmeta_image --flags 3 --padding_size 4096 --output "$WORKDIR/repack/vbmeta.img"
+    PAYLOAD_PARTITIONS+=("vbmeta")
+fi
+rm -rf "$WORKDIR/base"
+
+echo "--- Kích thước các phân vùng sẽ đóng vào payload.bin ---"
+ls -lh "$WORKDIR/repack/"
+
+echo "=== [8/8] Build payload.bin & đóng file ZIP thành phẩm ==="
+BUILD_TIMESTAMP=$(TZ="Asia/Ho_Chi_Minh" date "+%d%m%Y_%H%M%S")
+OUTPUT_ZIP_NAME="${DEVICE_NAME}_${HYPEROS_VERSION}_${BUILD_TIMESTAMP}.zip"
+OUTPUT_ZIP_PATH="$OUT_DIR/$OUTPUT_ZIP_NAME"
+
+PART_CSV=$(IFS=,; echo "${PAYLOAD_PARTITIONS[*]}")
+echo "-> Tên file đầu ra mặc định: $OUTPUT_ZIP_NAME"
+echo "-> Danh sách phân vùng payload.bin: $PART_CSV"
+
+python3 "$SCRIPTS_DIR/build_payload.py" build \
+    --proto-dir "$BIN_DIR" \
+    --base-info "$WORKDIR/base_payload_info.json" \
+    --images-dir "$WORKDIR/repack" \
+    --partitions "$PART_CSV" \
+    --output-zip "$OUTPUT_ZIP_PATH" \
+    --work-dir "$WORKDIR/payload_work" \
+    --simg2img "$BIN_DIR/simg2img" \
+    --hyperos-version "$HYPEROS_VERSION" \
+    --device "${BASE_PRE_DEVICE:-$DEVICE_CODENAME}" \
+    --post-build "${PORT_FINGERPRINT:-}" \
+    --post-sdk "${PORT_SDK:-}" \
+    --post-security-patch "${PORT_SECURITY_PATCH:-}" \
+    --compression "$PAYLOAD_COMPRESSION" \
+    --xz-preset "$PAYLOAD_XZ_PRESET" \
+    --remove-input-images \
+    --remove-temp-payload \
+    --save-properties "$DEV_DIR/payload_properties.txt"
+
+echo "=== Xác thực file ZIP & payload.bin bằng payload-dumper-go ==="
+"$BIN_DIR/payload-dumper-go" -l "$OUTPUT_ZIP_PATH"
+
+rm -rf "$WORKDIR"
+echo "================================================================="
+echo "HOÀN TẤT!"
+echo "File thành phẩm : $OUTPUT_ZIP_PATH"
+echo "Dung lượng      : $(du -h "$OUTPUT_ZIP_PATH" | cut -f1)"
+echo "SHA-256         : $(sha256sum "$OUTPUT_ZIP_PATH" | cut -d' ' -f1)"
+echo "================================================================="

@@ -11,21 +11,21 @@ on:
         description: 'Link Port ROM HyperOS (GDrive / Pixeldrain / HuggingFace / Direct)'
         required: true
         type: string
-      super_size:
-        description: 'SUPER_SIZE (byte) - Để trống nếu muốn tự lấy từ Flyme zip hoặc config.env'
-        required: false
-        default: ''
-        type: string
-      build_name:
-        description: 'Tên file ROM thành phẩm (không cần .zip)'
-        required: true
-        default: 'HyperOS_Port_Lucky08_Fastboot'
-        type: string
       rclone_dest:
         description: 'Thư mục đích trên Cloud (vd: gdrive:ROM/Lucky08)'
-        required: true
+        required: false
         default: 'gdrive:ROM/Lucky08'
         type: string
+      enable_debloat:
+        description: 'Chạy debloat.sh (khuyến nghị tắt ở lần build boot đầu tiên; com.android.updater luôn tự gỡ)'
+        required: false
+        default: false
+        type: boolean
+      enable_debug_props:
+        description: 'Bật ADB debug sớm trong build.prop (ro.adb.secure=0, ro.debuggable=1)'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   build-port:
@@ -47,30 +47,35 @@ jobs:
       - name: Install Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y aria2 curl unzip p7zip-full python3 python3-pip rclone
+          sudo apt-get install -y \
+            aria2 curl unzip zip p7zip-full file binutils brotli \
+            aapt e2fsprogs protobuf-compiler python3 python3-pip python3-protobuf rclone
           pip3 install --break-system-packages gdown
 
-      - name: Auto Download Linux Tools (bin/)
+      - name: Build HyperOS Port ROM
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BASE_URL: ${{ inputs.base_url }}
+          PORT_URL: ${{ inputs.port_url }}
+          ENABLE_DEBLOAT: ${{ inputs.enable_debloat }}
+          ENABLE_DEBUG_PROPS: ${{ inputs.enable_debug_props }}
         run: |
-          chmod +x setup_tools.sh port.sh debloat.sh upload.sh
-          ./setup_tools.sh
+          chmod +x build.sh
+          ./build.sh "$BASE_URL" "$PORT_URL"
 
-      - name: Configure Rclone
-        run: |
-          mkdir -p ~/.config/rclone
-          echo "${{ secrets.RCLONE_CONF }}" > ~/.config/rclone/rclone.conf
-
-      - name: Run Integrated Extract & Build
-        run: |
-          ./port.sh "${{ inputs.base_url }}" "${{ inputs.port_url }}" "${{ inputs.build_name }}" "${{ inputs.super_size }}"
-
-      - name: Save Extracted Base Info (Artifact)
+      - name: Save Base Info, Compatibility Report & Payload Properties (Artifact)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: lucky08-base-files
+          name: lucky08-build-info
           path: devices/lucky08/
 
-      - name: Upload ROM to Cloud
+      - name: Setup Rclone...
         run: |
-          ./upload.sh "${{ inputs.rclone_dest }}"
+          sudo -E bash uploadROM.sh setup "${{ secrets.GH_TOKEN }}" "${{ secrets.GH_REPO }}" "${{ secrets.RCLONE_TOKEN_PATH }}"
+
+      - name: Upload ROM...
+        env:
+          RCLONE_DEST: ${{ inputs.rclone_dest }}
+        run: |
+          sudo -E bash uploadROM.sh
