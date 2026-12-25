@@ -280,8 +280,8 @@ cmd_upload() {
         exit 1
     fi
 
-    # Tự động xác định remote & thư mục đích hợp lệ dựa trên rclone listremotes
-    local REQUESTED_DEST="${1:-${RCLONE_DEST:-ROM/Lucky08}}"
+    # Tự động xác định remote & thư mục đích (mặc định: Lucky08 trên remote đầu tiên)
+    local REQUESTED_DEST="${1:-${RCLONE_DEST:-Lucky08}}"
     local REMOTES
     REMOTES=$(rclone --config "$ACTIVE_CONF" listremotes)
     local FIRST_REMOTE
@@ -305,6 +305,9 @@ cmd_upload() {
     else
         FINAL_DEST="${FIRST_REMOTE}${REQUESTED_DEST}"
     fi
+
+    echo "=== Đảm bảo thư mục đích tồn tại trên Cloud: $FINAL_DEST ==="
+    rclone --config "$ACTIVE_CONF" mkdir "$FINAL_DEST"
 
     echo "=== Đang upload ROM lên $FINAL_DEST ==="
     ls -lh "${ZIP_FILES[@]}"

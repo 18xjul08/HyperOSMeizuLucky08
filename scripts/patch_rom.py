@@ -498,6 +498,27 @@ def _set_or_append_props(prop_file: Path, updates: Dict[str, str]):
     prop_file.write_text("\n".join(new_lines) + "\n", encoding="utf-8", newline="\n")
 
 
+def _replace_existing_props_only(prop_file: Path, updates: Dict[str, str]) -> int:
+    """Update keys only where they already exist in earlier-loaded prop files (so ro.* props don't conflict)."""
+    if not prop_file.is_file() or not updates:
+        return 0
+    lines = prop_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    changed = 0
+    new_lines: List[str] = []
+    for line in lines:
+        s = line.strip()
+        if s and not s.startswith("#") and "=" in s:
+            k = s.split("=", 1)[0].strip()
+            if k in updates:
+                new_lines.append(f"{k}={updates[k]}")
+                changed += 1
+                continue
+        new_lines.append(line)
+    if changed:
+        prop_file.write_text("\n".join(new_lines) + "\n", encoding="utf-8", newline="\n")
+    return changed
+
+
 def cmd_apply_props(args):
     build_dir = Path(args.build_dir)
     product_prop = build_dir / "product" / "etc" / "build.prop"
@@ -514,6 +535,17 @@ def cmd_apply_props(args):
         updates["persist.sys.usb.config"] = "adb"
 
     if updates:
+        # Đảm bảo không bị giá trị cũ trong system/system_ext chặn quyền ghi ro.*
+        earlier_props = [
+            build_dir / "system" / "system" / "etc" / "prop.default",
+            build_dir / "system" / "system" / "build.prop",
+            build_dir / "system" / "build.prop",
+            build_dir / "system_ext" / "etc" / "build.prop",
+        ]
+        for ep in earlier_props:
+            n = _replace_existing_props_only(ep, updates)
+            if n:
+                print(f"[apply-props] Đã cập nhật {n} prop trùng trong {ep.relative_to(build_dir)}")
         _set_or_append_props(product_prop, updates)
         print(f"[apply-props] Đã áp dụng vào product/etc/build.prop: {updates}")
     else:

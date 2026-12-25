@@ -168,11 +168,29 @@ fi
 chmod +x "$BIN_DIR"/* 2>/dev/null || true
 chmod -x "$BIN_DIR/update_metadata.proto" "$BIN_DIR/update_metadata_pb2.py" "$BIN_DIR/.gitkeep" 2>/dev/null || true
 
+echo "=== Kiểm tra các công cụ hệ thống ==="
+for sys_tool in aria2c curl unzip zip file strings brotli aapt protoc python3 gdown git rclone; do
+    if ! command -v "$sys_tool" >/dev/null 2>&1; then
+        echo "LỖI: Thiếu công cụ hệ thống '$sys_tool' trong PATH!"
+        exit 1
+    fi
+done
+
 echo "=== Kiểm tra các tool trong bin/ ==="
 ls -lh "$BIN_DIR"
-for req in payload-dumper-go extract.erofs mkfs.erofs simg2img lpdump avbtool magiskboot update_metadata_pb2.py sdat2img.py; do
-    if [ ! -s "$BIN_DIR/$req" ]; then
-        echo "LỖI: Thiếu tool $req trong $BIN_DIR!"
+for req in payload-dumper-go extract.erofs mkfs.erofs simg2img lpdump magiskboot; do
+    if [ ! -s "$BIN_DIR/$req" ] || [ ! -x "$BIN_DIR/$req" ]; then
+        echo "LỖI: Thiếu hoặc không thể thực thi tool '$req' trong $BIN_DIR!"
+        exit 1
+    fi
+    if ! file "$BIN_DIR/$req" | grep -qi "ELF.*x86-64"; then
+        echo "LỖI: File '$BIN_DIR/$req' không phải binary Linux x86_64 hợp lệ! ($(file "$BIN_DIR/$req"))"
+        exit 1
+    fi
+done
+for req_py in avbtool update_metadata_pb2.py sdat2img.py; do
+    if [ ! -s "$BIN_DIR/$req_py" ]; then
+        echo "LỖI: Thiếu script '$req_py' trong $BIN_DIR!"
         exit 1
     fi
 done
@@ -180,7 +198,7 @@ if [ ! -s "$BIN_DIR/dump.erofs" ]; then
     echo "CẢNH BÁO: Không có dump.erofs, sẽ dùng cấu hình nén mặc định lz4hc,9."
 fi
 
-python3 "$BIN_DIR/avbtool" version >/dev/null
+python3 "$BIN_DIR/avbtool" version
 python3 - "$BIN_DIR" <<'PYEOF'
 import sys
 sys.path.insert(0, sys.argv[1])

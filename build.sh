@@ -16,8 +16,7 @@ SCRIPTS_DIR="$SCRIPT_DIR/scripts"
 DEV_DIR="$SCRIPT_DIR/devices/lucky08"
 OUT_DIR="$SCRIPT_DIR/out"
 
-ENABLE_DEBLOAT="${ENABLE_DEBLOAT:-false}"
-ENABLE_DEBUG_PROPS="${ENABLE_DEBUG_PROPS:-false}"
+ENABLE_DEBUG_PROPS="${ENABLE_DEBUG_PROPS:-true}"
 PAYLOAD_COMPRESSION="${PAYLOAD_COMPRESSION:-xz}"
 PAYLOAD_XZ_PRESET="${PAYLOAD_XZ_PRESET:-2}"
 DEVICE_NAME="${DEVICE_NAME:-Lucky08}"
@@ -25,8 +24,6 @@ DEVICE_CODENAME="${DEVICE_CODENAME:-lucky08}"
 
 chmod +x \
     "$SCRIPT_DIR/setup_tools.sh" \
-    "$SCRIPT_DIR/debloat.sh" \
-    "$SCRIPT_DIR/upload.sh" \
     "$SCRIPT_DIR/uploadROM.sh" \
     "$SCRIPTS_DIR/build_payload.py" \
     "$SCRIPTS_DIR/patch_rom.py" 2>/dev/null || true
@@ -81,39 +78,65 @@ download_rom() {
     local DEST="$2"
     local DIR
     local FILE
+    local URL_LOWER
+    local BROWSER_UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     DIR="$(dirname "$DEST")"
     FILE="$(basename "$DEST")"
 
-    URL=$(printf '%s' "$URL" | sed 's/^Https:/https:/i; s/^Http:/http:/i')
+    URL=$(printf '%s' "$URL" | tr -d '\r\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/^Https:/https:/i; s/^Http:/http:/i')
+    URL_LOWER=$(printf '%s' "$URL" | tr '[:upper:]' '[:lower:]')
     rm -f "$DEST" "${DEST}.aria2"
 
-    if [[ "$URL" == *"drive.google.com"* ]]; then
+    if [[ "$URL_LOWER" == *"drive.google.com"* ]]; then
         echo "-> Phát hiện link Google Drive..."
         gdown --fuzzy "$URL" -O "$DEST"
-    elif [[ "$URL" == *"pixeldrain.com/u/"* ]]; then
+    elif [[ "$URL_LOWER" == *"pixeldrain.com/u/"* ]]; then
         echo "-> Phát hiện link Pixeldrain..."
         local ID="${URL##*/u/}"
         ID="${ID%%\?*}"
         aria2c -x16 -s16 -k1M --max-tries=5 --retry-wait=3 --allow-overwrite=true \
             -d "$DIR" -o "$FILE" "https://pixeldrain.com/api/file/$ID" \
             || curl -fsSL --retry 3 -o "$DEST" "https://pixeldrain.com/api/file/$ID"
+    elif [[ "$URL_LOWER" == *"flyme.cn"* || "$URL_LOWER" == *"flymeos.com"* || "$URL_LOWER" == *"meizu.com"* || "$URL_LOWER" == *"mzres.com"* ]]; then
+        echo "-> Phát hiện link từ server Flyme/Meizu..."
+        local FLYME_REF="https://www.flyme.cn/"
+        local REAL_URL=""
+        REAL_URL=$(curl -sIL -A "$BROWSER_UA" -e "$FLYME_REF" --max-time 30 -o /dev/null -w '%{url_effective}' "$URL" || true)
+        if [ -z "$REAL_URL" ]; then
+            REAL_URL=$(curl -sL -A "$BROWSER_UA" -e "$FLYME_REF" --max-time 30 --range 0-0 -o /dev/null -w '%{url_effective}' "$URL" || true)
+        fi
+        [ -z "$REAL_URL" ] && REAL_URL="$URL"
+        echo "   Flyme Direct URL: $REAL_URL"
+
+        if ! aria2c -x16 -s16 -k1M --max-tries=5 --retry-wait=3 --allow-overwrite=true \
+            -U "$BROWSER_UA" --header="Referer: $FLYME_REF" \
+            -d "$DIR" -o "$FILE" "$REAL_URL"; then
+            echo "   aria2c (Direct URL) thất bại, thử lại 4 luồng với URL gốc..."
+            rm -f "$DEST" "${DEST}.aria2"
+            if ! aria2c -x4 -s4 -k1M --max-tries=5 --retry-wait=3 --allow-overwrite=true \
+                -U "$BROWSER_UA" --header="Referer: $FLYME_REF" \
+                -d "$DIR" -o "$FILE" "$URL"; then
+                echo "   aria2c thất bại, fallback sang curl (có Referer Flyme)..."
+                rm -f "$DEST" "${DEST}.aria2"
+                curl -fL --retry 5 --retry-delay 3 -A "$BROWSER_UA" -e "$FLYME_REF" -o "$DEST" "$URL" \
+                    || curl -fL --retry 5 --retry-delay 3 -A "$BROWSER_UA" -o "$DEST" "$URL"
+            fi
+        fi
     else
         echo "-> Đang giải mã và tải Direct/Redirect Link..."
         local REAL_URL=""
-        REAL_URL=$(curl -sL -A "Mozilla/5.0" --max-time 30 --range 0-0 -o /dev/null -w '%{url_effective}' "$URL" || true)
-        if [ -z "$REAL_URL" ]; then
-            REAL_URL="$URL"
-        fi
+        REAL_URL=$(curl -sL -A "$BROWSER_UA" --max-time 30 --range 0-0 -o /dev/null -w '%{url_effective}' "$URL" || true)
+        [ -z "$REAL_URL" ] && REAL_URL="$URL"
         echo "   Direct URL: $REAL_URL"
         if ! aria2c -x16 -s16 -k1M --max-tries=5 --retry-wait=3 --allow-overwrite=true \
-            -U "Mozilla/5.0" -d "$DIR" -o "$FILE" "$REAL_URL"; then
+            -U "$BROWSER_UA" -d "$DIR" -o "$FILE" "$REAL_URL"; then
             echo "   aria2c 16 luồng thất bại, thử lại với 4 luồng..."
             rm -f "$DEST" "${DEST}.aria2"
             if ! aria2c -x4 -s4 -k1M --max-tries=5 --retry-wait=3 --allow-overwrite=true \
-                -U "Mozilla/5.0" -d "$DIR" -o "$FILE" "$REAL_URL"; then
+                -U "$BROWSER_UA" -d "$DIR" -o "$FILE" "$REAL_URL"; then
                 echo "   aria2c thất bại, fallback sang curl..."
                 rm -f "$DEST" "${DEST}.aria2"
-                curl -fL --retry 3 -A "Mozilla/5.0" -o "$DEST" "$URL"
+                curl -fL --retry 5 --retry-delay 3 -A "$BROWSER_UA" -o "$DEST" "$URL"
             fi
         fi
     fi
@@ -493,13 +516,6 @@ if [ -d "$DEV_DIR/fixes" ]; then
             sudo cp -a "$DEV_DIR/fixes/$sub/." "$WORKDIR/build/$sub/"
         fi
     done
-fi
-
-# 5h. Debloat (mặc định tắt cho build đầu theo hướng dẫn; bật qua ENABLE_DEBLOAT=true)
-if [ "$ENABLE_DEBLOAT" = "true" ]; then
-    WORKDIR="$WORKDIR" DEV_DIR="$DEV_DIR" bash "$SCRIPT_DIR/debloat.sh"
-else
-    echo "-> Bỏ qua debloat (ENABLE_DEBLOAT=false, chỉ đã gỡ com.android.updater)."
 fi
 
 echo "=== [6/8] Đồng bộ fs_config/file_contexts & đóng gói lại EROFS ==="
