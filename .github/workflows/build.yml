@@ -12,6 +12,9 @@ on:
         required: true
         type: string
 
+permissions:
+  contents: read
+
 jobs:
   Initialize:
     runs-on: ubuntu-latest
@@ -40,8 +43,6 @@ jobs:
       - name: Checkout toolbuild source
         uses: actions/checkout@v6
         with:
-          repository: 18xjul08/HyperOSMeizuLucky08
-          token: ${{ secrets.GH_TOKEN || github.token }}
           lfs: true
 
 
@@ -67,7 +68,7 @@ jobs:
 
       - name: Build HyperOS Port ROM
         env:
-          GITHUB_TOKEN: ${{ secrets.GH_TOKEN || github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
           BASE_URL: ${{ inputs.base_url }}
           PORT_URL: ${{ inputs.port_url }}
         run: |
@@ -82,13 +83,21 @@ jobs:
           path: devices/lucky08/
 
       - name: Setup Rclone...
+        id: rclone_setup
         env:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
           GH_REPO: ${{ secrets.GH_REPO }}
           RCLONE_TOKEN_PATH: ${{ secrets.RCLONE_TOKEN_PATH }}
         run: |
+          if [ -z "$RCLONE_TOKEN_PATH" ] && [ -z "$GH_REPO" ]; then
+            echo "Chưa cấu hình Rclone secrets, bỏ qua bước upload."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           sudo -E bash uploadROM.sh setup "$GH_TOKEN" "$GH_REPO" "$RCLONE_TOKEN_PATH"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
 
       - name: Upload ROM...
+        if: steps.rclone_setup.outputs.ready == 'true'
         run: |
           sudo -E bash uploadROM.sh
