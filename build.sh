@@ -5,7 +5,12 @@ BASE_URL="${1:-}"
 PORT_URL="${2:-}"
 
 if [ -z "$BASE_URL" ] || [ -z "$PORT_URL" ]; then
-    echo "Cách dùng: $0 <BASE_ROM_URL> <PORT_ROM_URL>"
+    echo "Cách dùng: $0 <BASE_ROM_URL_HOAC_FILE_ZIP> <PORT_ROM_URL_HOAC_FILE_ZIP>"
+    exit 1
+fi
+
+if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
+    echo "LỖI: build.sh chỉ hỗ trợ chạy trên Linux x86_64 (hoặc WSL2 Linux x86_64)."
     exit 1
 fi
 
@@ -26,13 +31,11 @@ chmod +x \
     "$SCRIPT_DIR/setup_tools.sh" \
     "$SCRIPT_DIR/uploadROM.sh" \
     "$SCRIPTS_DIR/build_payload.py" \
-    "$SCRIPTS_DIR/patch_rom.py" 2>/dev/null || true
+    "$SCRIPTS_DIR/patch_rom.py" \
+    "$SCRIPTS_DIR/patch_framework.py" 2>/dev/null || true
 
-echo "=== [0/8] Kiểm tra & tự động tải bộ công cụ (bin/) ==="
+echo "=== [0/8] Kiểm tra & bổ sung bộ công cụ Linux x86_64 (bin/) ==="
 bash "$SCRIPT_DIR/setup_tools.sh"
-
-chmod +x "$BIN_DIR"/* 2>/dev/null || true
-chmod -x "$BIN_DIR/update_metadata.proto" "$BIN_DIR/update_metadata_pb2.py" "$BIN_DIR/.gitkeep" 2>/dev/null || true
 
 rm -rf "$WORKDIR" "$OUT_DIR"/*.zip "$DEV_DIR/extracted"
 mkdir -p \
@@ -79,24 +82,45 @@ download_rom() {
     local DIR
     local FILE
     local URL_LOWER
+    local HAS_ARIA2=false
     local BROWSER_UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     DIR="$(dirname "$DEST")"
     FILE="$(basename "$DEST")"
 
-    URL=$(printf '%s' "$URL" | tr -d '\r\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/^Https:/https:/i; s/^Http:/http:/i')
-    URL_LOWER=$(printf '%s' "$URL" | tr '[:upper:]' '[:lower:]')
+    command -v aria2c >/dev/null 2>&1 && HAS_ARIA2=true
+    URL=$(printf '%s' "$URL" | tr -d '\r\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
     rm -f "$DEST" "${DEST}.aria2"
+
+    # Hỗ trợ build local: nếu truyền đường dẫn file .zip cục bộ thì tạo symlink (không copy tốn đĩa và không xóa file gốc)
+    if [ -f "$URL" ]; then
+        echo "-> Phát hiện file ROM cục bộ: $URL"
+        verify_zip_file "$URL"
+        ln -sf "$(readlink -f "$URL")" "$DEST"
+        echo "   Dùng trực tiếp $(basename "$URL"): $(du -hL "$DEST" | cut -f1) | MD5: $(md5sum "$DEST" | cut -d' ' -f1)"
+        return 0
+    fi
+
+    URL=$(printf '%s' "$URL" | sed 's/^Https:/https:/i; s/^Http:/http:/i')
+    URL_LOWER=$(printf '%s' "$URL" | tr '[:upper:]' '[:lower:]')
 
     if [[ "$URL_LOWER" == *"drive.google.com"* ]]; then
         echo "-> Phát hiện link Google Drive..."
+        if ! command -v gdown >/dev/null 2>&1; then
+            echo "LỖI: Cần cài 'gdown' (pip3 install gdown) để tải link Google Drive!"
+            exit 1
+        fi
         gdown --fuzzy "$URL" -O "$DEST"
     elif [[ "$URL_LOWER" == *"pixeldrain.com/u/"* ]]; then
         echo "-> Phát hiện link Pixeldrain..."
         local ID="${URL##*/u/}"
         ID="${ID%%\?*}"
-        aria2c -x16 -s16 -k1M --max-tries=5 --retry-wait=3 --allow-overwrite=true \
-            -d "$DIR" -o "$FILE" "https://pixeldrain.com/api/file/$ID" \
-            || curl -fsSL --retry 3 -o "$DEST" "https://pixeldrain.com/api/file/$ID"
+        if [ "$HAS_ARIA2" = "true" ]; then
+            aria2c -x16 -s16 -k1M --max-tries=5 --retry-wait=3 --allow-overwrite=true \
+                -d "$DIR" -o "$FILE" "https://pixeldrain.com/api/file/$ID" \
+                || curl -fsSL --retry 3 -o "$DEST" "https://pixeldrain.com/api/file/$ID"
+        else
+            curl -fsSL --retry 3 -o "$DEST" "https://pixeldrain.com/api/file/$ID"
+        fi
     elif [[ "$URL_LOWER" == *"flyme.cn"* || "$URL_LOWER" == *"flymeos.com"* || "$URL_LOWER" == *"meizu.com"* || "$URL_LOWER" == *"mzres.com"* ]]; then
         echo "-> Phát hiện link từ server Flyme/Meizu..."
         local FLYME_REF="https://www.flyme.cn/"
@@ -108,19 +132,19 @@ download_rom() {
         [ -z "$REAL_URL" ] && REAL_URL="$URL"
         echo "   Flyme Direct URL: $REAL_URL"
 
-        if ! aria2c -x16 -s16 -k1M --max-tries=5 --retry-wait=3 --allow-overwrite=true \
+        if [ "$HAS_ARIA2" = "true" ] && aria2c -x16 -s16 -k1M --max-tries=5 --retry-wait=3 --allow-overwrite=true \
             -U "$BROWSER_UA" --header="Referer: $FLYME_REF" \
             -d "$DIR" -o "$FILE" "$REAL_URL"; then
-            echo "   aria2c (Direct URL) thất bại, thử lại 4 luồng với URL gốc..."
+            :
+        elif [ "$HAS_ARIA2" = "true" ] && { rm -f "$DEST" "${DEST}.aria2"; aria2c -x4 -s4 -k1M --max-tries=5 --retry-wait=3 --allow-overwrite=true \
+            -U "$BROWSER_UA" --header="Referer: $FLYME_REF" \
+            -d "$DIR" -o "$FILE" "$URL"; }; then
+            :
+        else
+            echo "   Chuyển sang tải bằng curl (có Referer Flyme)..."
             rm -f "$DEST" "${DEST}.aria2"
-            if ! aria2c -x4 -s4 -k1M --max-tries=5 --retry-wait=3 --allow-overwrite=true \
-                -U "$BROWSER_UA" --header="Referer: $FLYME_REF" \
-                -d "$DIR" -o "$FILE" "$URL"; then
-                echo "   aria2c thất bại, fallback sang curl (có Referer Flyme)..."
-                rm -f "$DEST" "${DEST}.aria2"
-                curl -fL --retry 5 --retry-delay 3 -A "$BROWSER_UA" -e "$FLYME_REF" -o "$DEST" "$URL" \
-                    || curl -fL --retry 5 --retry-delay 3 -A "$BROWSER_UA" -o "$DEST" "$URL"
-            fi
+            curl -fL --retry 5 --retry-delay 3 -A "$BROWSER_UA" -e "$FLYME_REF" -o "$DEST" "$URL" \
+                || curl -fL --retry 5 --retry-delay 3 -A "$BROWSER_UA" -o "$DEST" "$URL"
         fi
     else
         echo "-> Đang giải mã và tải Direct/Redirect Link..."
@@ -128,21 +152,21 @@ download_rom() {
         REAL_URL=$(curl -sL -A "$BROWSER_UA" --max-time 30 --range 0-0 -o /dev/null -w '%{url_effective}' "$URL" || true)
         [ -z "$REAL_URL" ] && REAL_URL="$URL"
         echo "   Direct URL: $REAL_URL"
-        if ! aria2c -x16 -s16 -k1M --max-tries=5 --retry-wait=3 --allow-overwrite=true \
+        if [ "$HAS_ARIA2" = "true" ] && aria2c -x16 -s16 -k1M --max-tries=5 --retry-wait=3 --allow-overwrite=true \
             -U "$BROWSER_UA" -d "$DIR" -o "$FILE" "$REAL_URL"; then
-            echo "   aria2c 16 luồng thất bại, thử lại với 4 luồng..."
+            :
+        elif [ "$HAS_ARIA2" = "true" ] && { rm -f "$DEST" "${DEST}.aria2"; aria2c -x4 -s4 -k1M --max-tries=5 --retry-wait=3 --allow-overwrite=true \
+            -U "$BROWSER_UA" -d "$DIR" -o "$FILE" "$REAL_URL"; }; then
+            :
+        else
+            echo "   Chuyển sang tải bằng curl..."
             rm -f "$DEST" "${DEST}.aria2"
-            if ! aria2c -x4 -s4 -k1M --max-tries=5 --retry-wait=3 --allow-overwrite=true \
-                -U "$BROWSER_UA" -d "$DIR" -o "$FILE" "$REAL_URL"; then
-                echo "   aria2c thất bại, fallback sang curl..."
-                rm -f "$DEST" "${DEST}.aria2"
-                curl -fL --retry 5 --retry-delay 3 -A "$BROWSER_UA" -o "$DEST" "$URL"
-            fi
+            curl -fL --retry 5 --retry-delay 3 -A "$BROWSER_UA" -o "$DEST" "$URL"
         fi
     fi
 
     verify_zip_file "$DEST"
-    echo "   Tải xong $(basename "$DEST"): $(du -h "$DEST" | cut -f1) | MD5: $(md5sum "$DEST" | cut -d' ' -f1)"
+    echo "   Tải xong $(basename "$DEST"): $(du -hL "$DEST" | cut -f1) | MD5: $(md5sum "$DEST" | cut -d' ' -f1)"
 }
 
 detect_img_fs() {
@@ -268,10 +292,11 @@ group_name = groups[0]["name"] if groups else info.get("dp_info_txt", {}).get("s
 group_size = str(groups[0]["size"]) if groups else info.get("dp_info_txt", {}).get(f"super_{group_name}_group_size", "0")
 pre_device = (info.get("ota_metadata") or {}).get("pre-device", "lucky08")
 
-# Chỉ bung các phân vùng động cần thiết + boot/vbmeta (KHÔNG đụng tới firmware xbl/abl/tz/modem/dsp và bỏ qua base system.img để tiết kiệm 3-4GB đĩa)
+# Chỉ bung các phân vùng động cần thiết + boot/vbmeta (KHÔNG đụng tới firmware xbl/abl/tz/modem/dsp)
+# Có bung tạm system để trích xuất Camera gốc Meizu nếu Camera nằm ở /system, rồi xóa ngay trước khi tải Port ROM
 boot_avb = ["boot", "init_boot", "vendor_boot", "dtbo", "vbmeta", "vbmeta_system", "vbmeta_vendor"]
 want = []
-for p in [x for x in dyn_parts if x != "system"] + ["system_ext", "product", "vendor", "odm", "vendor_dlkm", "odm_dlkm", "system_dlkm"] + boot_avb:
+for p in dyn_parts + ["system", "system_ext", "product", "vendor", "odm", "vendor_dlkm", "odm_dlkm", "system_dlkm"] + boot_avb:
     if p in avail_set and p not in want:
         want.append(p)
 
@@ -353,11 +378,17 @@ if [ -f "$WORKDIR/base/boot.img" ]; then
 fi
 echo "-> Stock Kernel: $STOCK_KERNEL_VERSION"
 
-for part in vendor odm product system_ext; do
+for part in vendor odm product system_ext system; do
     if [ -f "$WORKDIR/base/${part}.img" ]; then
         extract_partition_img "$WORKDIR/base/${part}.img" "$WORKDIR/base_fs"
     fi
 done
+
+# Trích xuất Camera gốc Meizu (APK, quyền privapp-permissions, framework lib & native lib64) trước khi dọn base_fs
+sudo python3 "$SCRIPTS_DIR/patch_rom.py" extract-meizu-camera \
+    --stock-fs "$WORKDIR/base_fs" \
+    --out-dir "$WORKDIR/meizu_camera"
+sudo chown -R "$(id -u):$(id -g)" "$WORKDIR/meizu_camera" 2>/dev/null || true
 
 VENDOR_PROP="$WORKDIR/base_fs/vendor/build.prop"
 VENDOR_API_LEVEL="$(get_prop_safe "$VENDOR_PROP" "ro.vendor.api_level")"
@@ -407,7 +438,7 @@ sudo chown -R "$(id -u):$(id -g)" "$DEV_DIR/extracted" 2>/dev/null || true
 
 # Giải phóng ngay các image stock không cần đóng vào payload (system/product/system_ext lấy từ donor)
 rm -f "$WORKDIR/base/system.img" "$WORKDIR/base/product.img" "$WORKDIR/base/system_ext.img"
-sudo rm -rf "$WORKDIR/base_fs/product"
+sudo rm -rf "$WORKDIR/base_fs/system" "$WORKDIR/base_fs/product"
 show_disk
 
 echo "=== [3/8] Tải, kiểm tra & bung Port ROM (HyperOS Donor) ==="
@@ -484,13 +515,30 @@ sudo python3 "$SCRIPTS_DIR/patch_rom.py" patch-vndk \
 # Dọn sạch base_fs sau khi xong compat-check và patch-vndk để giải phóng dung lượng
 sudo rm -rf "$WORKDIR/base_fs"
 
-# 5d. Áp dụng build.prop (LCD density nếu cấu hình + debug props nếu bật)
+# 5d. Áp dụng build.prop (LCD density nếu cấu hình + bật USB debugging sớm mặc định)
 PROP_ARGS=(--build-dir "$WORKDIR/build")
 [ -n "${LCD_DENSITY:-}" ] && PROP_ARGS+=(--lcd-density "$LCD_DENSITY")
 [ "$ENABLE_DEBUG_PROPS" = "true" ] && PROP_ARGS+=(--debug-props)
 sudo python3 "$SCRIPTS_DIR/patch_rom.py" apply-props "${PROP_ARGS[@]}"
 
-# 5e. Áp dụng Overlay phần cứng (extracted trước, overlay người dùng tùy chỉnh ghi đè sau)
+# 5e. Vá Framework tương thích HyperOS (apktool) & cấu hình device_features cho Lucky 08
+sudo env "PATH=$PATH" python3 "$SCRIPTS_DIR/patch_framework.py" \
+    --build-dir "$WORKDIR/build" \
+    --apktool "$BIN_DIR/apktool.jar" \
+    --report "$DEV_DIR/compat_report.txt"
+sudo chown "$(id -u):$(id -g)" "$DEV_DIR/compat_report.txt" 2>/dev/null || true
+
+# 5f. Bê Camera gốc Meizu vào /product và gỡ MiuiCamera không tương thích
+if [ -d "$WORKDIR/meizu_camera" ]; then
+    sudo python3 "$SCRIPTS_DIR/patch_rom.py" install-meizu-camera \
+        --stage-dir "$WORKDIR/meizu_camera" \
+        --build-dir "$WORKDIR/build" \
+        --report "$DEV_DIR/compat_report.txt"
+    sudo chown "$(id -u):$(id -g)" "$DEV_DIR/compat_report.txt" 2>/dev/null || true
+    sudo rm -rf "$WORKDIR/meizu_camera"
+fi
+
+# 5g. Áp dụng Overlay phần cứng (extracted trước, overlay người dùng tùy chỉnh ghi đè sau)
 sudo mkdir -p "$WORKDIR/build/product/overlay"
 if [ -d "$DEV_DIR/extracted/overlay" ]; then
     sudo find "$DEV_DIR/extracted/overlay" -maxdepth 2 -type f -name "*.apk" \
@@ -501,7 +549,7 @@ if [ -d "$DEV_DIR/overlay" ]; then
         -exec cp -f {} "$WORKDIR/build/product/overlay/" \;
 fi
 
-# 5f. Áp dụng DisplayConfig từ Stock (nếu người dùng chưa cung cấp bản tùy chỉnh trong fixes/)
+# 5h. Áp dụng DisplayConfig từ Stock (nếu người dùng chưa cung cấp bản tùy chỉnh trong fixes/)
 if [ -d "$DEV_DIR/extracted/displayconfig" ] && [ -n "$(find "$DEV_DIR/extracted/displayconfig" -type f 2>/dev/null | head -n 1)" ]; then
     if [ ! -d "$DEV_DIR/fixes/product/etc/displayconfig" ]; then
         sudo mkdir -p "$WORKDIR/build/product/etc/displayconfig"
@@ -509,7 +557,7 @@ if [ -d "$DEV_DIR/extracted/displayconfig" ] && [ -n "$(find "$DEV_DIR/extracted
     fi
 fi
 
-# 5g. Áp dụng các bản vá tùy chỉnh của người dùng trong devices/lucky08/fixes/
+# 5i. Áp dụng các bản vá tùy chỉnh của người dùng trong devices/lucky08/fixes/
 if [ -d "$DEV_DIR/fixes" ]; then
     for sub in system system_ext product; do
         if [ -d "$DEV_DIR/fixes/$sub" ] && [ -d "$WORKDIR/build/$sub" ]; then
@@ -546,7 +594,7 @@ done
 sudo rm -rf "$WORKDIR/build"
 show_disk
 
-echo "=== [7/8] Chuẩn bị phân vùng Stock (Vendor/ODM/DLKM/Boot) & vá vbmeta ==="
+echo "=== [7/8] Chuẩn bị phân vùng Stock (Vendor/ODM/DLKM/Boot), vá vendor_boot & vbmeta ==="
 PAYLOAD_PARTITIONS=("system" "system_ext" "product")
 
 for part in $STOCK_KEEP_DYN; do
@@ -556,9 +604,30 @@ for part in $STOCK_KEEP_DYN; do
     fi
 done
 
+HAVE_VENDOR_BOOT=false
+[ -f "$WORKDIR/base/vendor_boot.img" ] && HAVE_VENDOR_BOOT=true
+
 for part in $STOCK_BOOT_KEEP; do
     if [ -f "$WORKDIR/base/${part}.img" ]; then
-        mv -f "$WORKDIR/base/${part}.img" "$WORKDIR/repack/${part}.img"
+        if [ "$part" = "vendor_boot" ]; then
+            echo "-> Vá vendor_boot.img (thêm androidboot.selinux=permissive vào cmdline/bootconfig)..."
+            python3 "$SCRIPTS_DIR/patch_rom.py" patch-vendor-boot \
+                --input "$WORKDIR/base/vendor_boot.img" \
+                --output "$WORKDIR/repack/vendor_boot.img" \
+                --magiskboot "$BIN_DIR/magiskboot" \
+                --work-dir "$WORKDIR/vboot_patch" \
+                --report "$DEV_DIR/compat_report.txt"
+        elif [ "$part" = "boot" ] && [ "$HAVE_VENDOR_BOOT" = "false" ]; then
+            echo "-> Không có vendor_boot.img, vá boot.img (thêm androidboot.selinux=permissive)..."
+            python3 "$SCRIPTS_DIR/patch_rom.py" patch-vendor-boot \
+                --input "$WORKDIR/base/boot.img" \
+                --output "$WORKDIR/repack/boot.img" \
+                --magiskboot "$BIN_DIR/magiskboot" \
+                --work-dir "$WORKDIR/boot_patch" \
+                --report "$DEV_DIR/compat_report.txt"
+        else
+            mv -f "$WORKDIR/base/${part}.img" "$WORKDIR/repack/${part}.img"
+        fi
         PAYLOAD_PARTITIONS+=("$part")
     fi
 done

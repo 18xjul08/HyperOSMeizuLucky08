@@ -12,20 +12,23 @@ ROOT_CONF="/root/.config/rclone/rclone.conf"
 ensure_rclone_installed() {
     if ! command -v rclone >/dev/null 2>&1; then
         echo "-> Chưa thấy rclone, tiến hành cài đặt..."
+        local SUDO_CMD=""
+        [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && SUDO_CMD="sudo"
         if command -v apt-get >/dev/null 2>&1; then
-            apt-get update -qq && apt-get install -y -qq rclone
+            $SUDO_CMD apt-get update -qq && $SUDO_CMD apt-get install -y -qq rclone
         else
-            curl -fsSL https://rclone.org/install.sh | bash
+            curl -fsSL https://rclone.org/install.sh | $SUDO_CMD bash
         fi
     fi
 }
 
 install_conf_file() {
     local SRC="$1"
-    mkdir -p "$(dirname "$PRIMARY_CONF")" "$(dirname "$ROOT_CONF")"
+    mkdir -p "$(dirname "$PRIMARY_CONF")"
     cp -f "$SRC" "$PRIMARY_CONF"
     chmod 600 "$PRIMARY_CONF"
-    if [ "$PRIMARY_CONF" != "$ROOT_CONF" ]; then
+    if [ "$(id -u)" -eq 0 ] && [ "$PRIMARY_CONF" != "$ROOT_CONF" ]; then
+        mkdir -p "$(dirname "$ROOT_CONF")"
         cp -f "$SRC" "$ROOT_CONF"
         chmod 600 "$ROOT_CONF"
     fi

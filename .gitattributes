@@ -5,4 +5,11 @@
 *.yaml text eol=lf
 *.env text eol=lf
 *.txt text eol=lf
+*.proto text eol=lf
 *.bat text eol=crlf
+*.jar binary
+bin/* binary
+bin/.gitkeep text eol=lf
+bin/*.py text eol=lf
+bin/*.proto text eol=lf
+bin/avbtool text eol=lf

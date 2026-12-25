@@ -720,6 +720,454 @@ def cmd_sync_fs_meta(args):
     )
 
 
+def _append_report(report_path: Optional[str], lines: List[str]):
+    if not report_path:
+        return
+    rp = Path(report_path)
+    rp.parent.mkdir(parents=True, exist_ok=True)
+    existing = rp.read_text(encoding="utf-8", errors="replace") if rp.is_file() else ""
+    sep = "\n" if existing and not existing.endswith("\n") else ""
+    rp.write_text(existing + sep + "\n".join(lines) + "\n", encoding="utf-8")
+
+
+def cmd_patch_vendor_boot(args):
+    """
+    Unpack vendor_boot.img (or boot.img) via magiskboot, inject androidboot.selinux=permissive
+    into header cmdline and bootconfig (if present), then repack cleanly.
+    """
+    src = Path(args.input).resolve()
+    dst = Path(args.output).resolve()
+    magiskboot = Path(args.magiskboot).resolve()
+    work_dir = Path(args.work_dir).resolve()
+
+    if not src.is_file():
+        raise FileNotFoundError(f"Boot image not found: {src}")
+    if not magiskboot.is_file():
+        raise FileNotFoundError(f"magiskboot not found: {magiskboot}")
+
+    if work_dir.exists():
+        shutil.rmtree(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        # magiskboot unpack -h dumps header (cmdline, pagesize, etc.) + bootconfig/ramdisk/dtb
+        res = subprocess.run(
+            [str(magiskboot), "unpack", "-h", str(src)],
+            cwd=str(work_dir),
+            capture_output=True,
+            text=True,
+        )
+        # Note: older magiskboot may return 0 or 3 for vendor_boot; verify header/files instead
+        extracted = [p.name for p in work_dir.iterdir()]
+        if res.returncode not in (0, 2, 3) or not extracted:
+            raise RuntimeError(
+                f"magiskboot unpack thất bại (rc={res.returncode}): {res.stdout}\n{res.stderr}"
+            )
+
+        changes: List[str] = []
+        report_lines = [
+            "",
+            f"=== Vá {src.name} (SELinux Permissive) ===",
+            f"Thành phần giải nén: {', '.join(sorted(extracted))}",
+        ]
+
+        # 1. Patch header cmdline
+        header_file = work_dir / "header"
+        if header_file.is_file():
+            hlines = header_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            new_hlines: List[str] = []
+            found_cmdline = False
+            for line in hlines:
+                if line.startswith("cmdline="):
+                    found_cmdline = True
+                    val = line[len("cmdline=") :].strip()
+                    # Remove any existing androidboot.selinux=... token
+                    tokens = [t for t in val.split() if not t.startswith("androidboot.selinux=")]
+                    tokens.append("androidboot.selinux=permissive")
+                    new_val = " ".join(tokens)
+                    new_hlines.append(f"cmdline={new_val}")
+                    changes.append("header:cmdline")
+                    report_lines.append(f"header cmdline mới: {new_val}")
+                else:
+                    new_hlines.append(line)
+            if not found_cmdline:
+                new_hlines.append("cmdline=androidboot.selinux=permissive")
+                changes.append("header:cmdline(new)")
+                report_lines.append("header cmdline mới: androidboot.selinux=permissive")
+            header_file.write_text("\n".join(new_hlines) + "\n", encoding="utf-8", newline="\n")
+
+        # 2. Patch bootconfig (Android 12+ Boot Header v4 vendor_boot)
+        for bc_name in ("bootconfig", "vendor_bootconfig", "extra"):
+            bc_file = work_dir / bc_name
+            if not bc_file.is_file():
+                continue
+            raw_bc = bc_file.read_bytes()
+            # Ensure it is a printable text bootconfig (not binary extra blob)
+            try:
+                text_bc = raw_bc.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if bc_name == "extra" and "androidboot." not in text_bc:
+                continue
+
+            bc_lines = [
+                ln
+                for ln in text_bc.splitlines()
+                if not re.match(r"^\s*androidboot\.selinux\s*=", ln)
+            ]
+            # Match quoting style already used in bootconfig (e.g. key = "val" vs key = val)
+            uses_quotes = bool(re.search(r'=\s*"[^"]*"', text_bc))
+            entry = 'androidboot.selinux = "permissive"' if uses_quotes else "androidboot.selinux = permissive"
+            bc_lines.append(entry)
+            bc_file.write_text("\n".join(bc_lines) + "\n", encoding="utf-8", newline="\n")
+            changes.append(f"{bc_name}")
+            report_lines.append(f"{bc_name}: thêm '{entry}'")
+
+        if not changes:
+            print(f"[patch-vendor-boot] CẢNH BÁO: Không thấy header/bootconfig trong {src.name}, giữ nguyên file gốc.")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            return
+
+        new_img = work_dir / "new-boot.img"
+        res_rep = subprocess.run(
+            [str(magiskboot), "repack", str(src), str(new_img)],
+            cwd=str(work_dir),
+            capture_output=True,
+            text=True,
+        )
+        if res_rep.returncode != 0 or not new_img.is_file() or new_img.stat().st_size == 0:
+            raise RuntimeError(
+                f"magiskboot repack thất bại (rc={res_rep.returncode}): {res_rep.stdout}\n{res_rep.stderr}"
+            )
+
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(new_img, dst)
+        print(
+            f"[patch-vendor-boot] Đã vá {src.name} ({', '.join(changes)}) -> "
+            f"{dst.name} ({dst.stat().st_size} bytes)"
+        )
+        _append_report(args.report, report_lines)
+    finally:
+        if work_dir.exists():
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _aapt_dump_permissions(apk_path: Path) -> List[str]:
+    perms: List[str] = []
+    if shutil.which("aapt") is None:
+        return perms
+    try:
+        res = subprocess.run(["aapt", "dump", "permissions", str(apk_path)], capture_output=True, text=True, timeout=20)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                m = re.search(r"uses-permission:\s+name='([^']+)'", line)
+                if m and m.group(1) not in perms:
+                    perms.append(m.group(1))
+    except Exception:
+        pass
+    return perms
+
+
+def _aapt_dump_uses_libraries(apk_path: Path) -> List[str]:
+    libs: List[str] = []
+    if shutil.which("aapt") is None:
+        return libs
+    try:
+        res = subprocess.run(["aapt", "dump", "badging", str(apk_path)], capture_output=True, text=True, timeout=20)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                m = re.search(r"uses-library(?:-not-required)?:'([^']+)'", line)
+                if m and m.group(1) not in libs:
+                    libs.append(m.group(1))
+    except Exception:
+        pass
+    return libs
+
+
+def cmd_extract_meizu_camera(args):
+    """
+    Locate Meizu stock camera (com.meizu.media.camera) & its companion permissions,
+    native libs, and <uses-library> jars from extracted Stock Flyme partitions into a staging dir.
+    """
+    stock_fs = Path(args.stock_fs)
+    out_dir = Path(args.out_dir)
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    app_roots = [
+        stock_fs / "product" / "priv-app",
+        stock_fs / "product" / "app",
+        stock_fs / "system_ext" / "priv-app",
+        stock_fs / "system_ext" / "app",
+        stock_fs / "system" / "system" / "priv-app",
+        stock_fs / "system" / "system" / "app",
+        stock_fs / "system" / "priv-app",
+        stock_fs / "system" / "app",
+    ]
+
+    found_apks: List[Tuple[str, Path]] = []  # (pkg_name, apk_path)
+    fallback_candidates: List[Path] = []
+    for root in app_roots:
+        if not root.is_dir():
+            continue
+        for apk in root.rglob("*.apk"):
+            low = str(apk).lower()
+            if "camera" not in low:
+                continue
+            pkg = _get_apk_package_name(apk) or ""
+            if pkg in ("com.meizu.media.camera", "com.meizu.camera", "com.flyme.camera") or (
+                ("meizu" in pkg or "flyme" in pkg) and "camera" in pkg
+            ):
+                found_apks.append((pkg, apk))
+            elif any(tok in low for tok in ("meizucamera", "flymecamera", "mzcamera", "/camera/camera.apk")):
+                fallback_candidates.append(apk)
+
+    if not found_apks and fallback_candidates:
+        for apk in fallback_candidates:
+            pkg = _get_apk_package_name(apk) or "com.meizu.media.camera"
+            found_apks.append((pkg, apk))
+
+    if not found_apks:
+        print("[meizu-camera] Không tìm thấy APK Camera gốc của Meizu trong stock_fs.")
+        return
+
+    meta: Dict = {"packages": [], "apps": [], "permissions": [], "libs": [], "frameworks": []}
+    seen_dirs: Set[Path] = set()
+    all_uses_libs: Set[str] = set()
+
+    for pkg, apk in found_apks:
+        app_dir = apk.parent
+        if app_dir in seen_dirs:
+            continue
+        seen_dirs.add(app_dir)
+        is_priv = "priv-app" in app_dir.parts
+        bucket = "priv-app" if is_priv else "app"
+        dst_app_dir = out_dir / bucket / app_dir.name
+        dst_app_dir.parent.mkdir(parents=True, exist_ok=True)
+        # Copy app folder excluding stale oat/ (odex/vdex compiled for Flyme ART)
+        shutil.copytree(
+            app_dir,
+            dst_app_dir,
+            symlinks=True,
+            ignore=shutil.ignore_patterns("oat", "*.odex", "*.vdex", "*.art", "*.prof", "*.bprof"),
+        )
+        meta["packages"].append(pkg)
+        meta["apps"].append(f"{bucket}/{app_dir.name} ({pkg})")
+        print(f"[meizu-camera] Trích xuất {pkg} từ {app_dir.relative_to(stock_fs)} -> {bucket}/{app_dir.name}")
+
+        # Generate privapp-permissions whitelist XML from APK manifest permissions
+        if is_priv:
+            req_perms = _aapt_dump_permissions(apk)
+            if req_perms:
+                perm_dir = out_dir / "etc" / "permissions"
+                perm_dir.mkdir(parents=True, exist_ok=True)
+                xml_out = perm_dir / f"privapp-permissions-{pkg}.xml"
+                root_el = ET.Element("permissions")
+                pa_el = ET.SubElement(root_el, "privapp-permissions", {"package": pkg})
+                for pm in req_perms:
+                    ET.SubElement(pa_el, "permission", {"name": pm})
+                tree = ET.ElementTree(root_el)
+                if hasattr(ET, "indent"):
+                    ET.indent(tree, space="    ")
+                tree.write(xml_out, encoding="utf-8", xml_declaration=True)
+                meta["permissions"].append(xml_out.name)
+
+        all_uses_libs.update(_aapt_dump_uses_libraries(apk))
+
+    # Copy stock permission/sysconfig XMLs referencing Meizu camera or its <uses-library> jars
+    aosp_std_libs = {
+        "org.apache.http.legacy",
+        "android.test.base",
+        "android.test.mock",
+        "android.test.runner",
+        "androidx.window.extensions",
+        "androidx.window.sidecar",
+        "com.google.android.maps",
+    }
+    custom_uses_libs = {lib for lib in all_uses_libs if lib not in aosp_std_libs}
+
+    etc_roots = [
+        stock_fs / "product" / "etc",
+        stock_fs / "system_ext" / "etc",
+        stock_fs / "system" / "system" / "etc",
+        stock_fs / "system" / "etc",
+    ]
+    fw_jars_to_copy: Dict[str, Path] = {}
+
+    for etc_root in etc_roots:
+        perm_src = etc_root / "permissions"
+        if not perm_src.is_dir():
+            continue
+        for xml_f in perm_src.glob("*.xml"):
+            txt = xml_f.read_text(encoding="utf-8", errors="replace")
+            matched_pkg = any(pkg in txt for pkg in meta["packages"])
+            matched_lib = any(lib in txt for lib in custom_uses_libs)
+            if not matched_pkg and not matched_lib:
+                continue
+            dst_perm = out_dir / "etc" / "permissions" / xml_f.name
+            dst_perm.parent.mkdir(parents=True, exist_ok=True)
+            if matched_lib:
+                # Parse <library name="..." file="..."/> and stage referenced JARs
+                try:
+                    t = ET.parse(xml_f)
+                    r = t.getroot()
+                    modified_xml = False
+                    for lib_el in r.findall(".//library"):
+                        lname = lib_el.attrib.get("name", "")
+                        lfile = lib_el.attrib.get("file", "")
+                        if lname in custom_uses_libs and lfile:
+                            jar_name = os.path.basename(lfile)
+                            # Find the jar in stock_fs
+                            for part_root in (
+                                stock_fs / "product" / "framework",
+                                stock_fs / "system_ext" / "framework",
+                                stock_fs / "system" / "system" / "framework",
+                                stock_fs / "system" / "framework",
+                            ):
+                                cand = part_root / jar_name
+                                if cand.is_file():
+                                    fw_jars_to_copy[jar_name] = cand
+                                    lib_el.attrib["file"] = f"/product/framework/{jar_name}"
+                                    modified_xml = True
+                                    break
+                    if modified_xml:
+                        t.write(dst_perm, encoding="utf-8", xml_declaration=True)
+                    elif not dst_perm.exists():
+                        shutil.copy2(xml_f, dst_perm)
+                except Exception:
+                    if not dst_perm.exists():
+                        shutil.copy2(xml_f, dst_perm)
+            elif not dst_perm.exists():
+                shutil.copy2(xml_f, dst_perm)
+            if xml_f.name not in meta["permissions"]:
+                meta["permissions"].append(xml_f.name)
+
+    for jar_name, jar_src in fw_jars_to_copy.items():
+        dst_fw = out_dir / "framework" / jar_name
+        dst_fw.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(jar_src, dst_fw)
+        meta["frameworks"].append(jar_name)
+        print(f"[meizu-camera] Trích xuất framework library cần thiết: {jar_name}")
+
+    # Copy Meizu/ArcSoft/Morpho camera native libs from stock lib64 (never core AOSP libs)
+    lib_pattern = re.compile(r"^(lib)?(meizu|flyme|mzcam|mz_cam|arcsoft|morpho|almalence|anc_|polarr).*\.so$", re.IGNORECASE)
+    lib_roots = [
+        stock_fs / "product" / "lib64",
+        stock_fs / "system_ext" / "lib64",
+        stock_fs / "system" / "system" / "lib64",
+        stock_fs / "system" / "lib64",
+    ]
+    dst_lib64 = out_dir / "lib64"
+    for lroot in lib_roots:
+        if not lroot.is_dir():
+            continue
+        for so_f in lroot.glob("*.so"):
+            if not lib_pattern.match(so_f.name):
+                continue
+            dst_so = dst_lib64 / so_f.name
+            if dst_so.exists():
+                continue
+            dst_lib64.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(so_f, dst_so)
+            meta["libs"].append(so_f.name)
+
+    (out_dir / "camera_meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(
+        f"[meizu-camera] Trích xuất xong: {len(meta['apps'])} app, "
+        f"{len(meta['permissions'])} permission xml, {len(meta['frameworks'])} framework jar, {len(meta['libs'])} native lib64."
+    )
+
+
+def cmd_install_meizu_camera(args):
+    """
+    Install staged Meizu stock camera into HyperOS build/product and remove incompatible MiuiCamera.
+    """
+    stage_dir = Path(args.stage_dir)
+    build_dir = Path(args.build_dir)
+    meta_file = stage_dir / "camera_meta.json"
+    if not meta_file.is_file():
+        print("[meizu-camera] Không có camera_meta.json (chưa trích xuất được Camera Meizu), giữ nguyên Camera mặc định.")
+        return
+
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    if not meta.get("apps"):
+        print("[meizu-camera] Không có APK Meizu Camera để cài, giữ nguyên Camera mặc định.")
+        return
+
+    # 1. Remove incompatible Xiaomi MiuiCamera (com.android.camera) so Meizu Camera is the stock camera
+    removed_xiaomi: List[str] = []
+    search_roots = [
+        build_dir / "product" / "priv-app",
+        build_dir / "product" / "app",
+        build_dir / "system_ext" / "priv-app",
+        build_dir / "system_ext" / "app",
+        build_dir / "system" / "system" / "priv-app",
+        build_dir / "system" / "system" / "app",
+    ]
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        for apk in root.rglob("*.apk"):
+            if "camera" not in str(apk).lower():
+                continue
+            pkg = _get_apk_package_name(apk)
+            if pkg == "com.android.camera":
+                app_dir = apk.parent
+                print(f"[meizu-camera] Gỡ MiuiCamera ({pkg}) tại {app_dir.relative_to(build_dir)}")
+                shutil.rmtree(app_dir, ignore_errors=True)
+                removed_xiaomi.append(str(app_dir.relative_to(build_dir)))
+
+    # 2. Copy Meizu Camera apps, permissions, framework jars, and non-conflicting lib64 into build/product/
+    product_dir = build_dir / "product"
+    for sub in ("priv-app", "app", "etc/permissions", "framework"):
+        src_sub = stage_dir / sub
+        if not src_sub.is_dir():
+            continue
+        dst_sub = product_dir / sub
+        dst_sub.mkdir(parents=True, exist_ok=True)
+        for item in src_sub.iterdir():
+            dst_item = dst_sub / item.name
+            if item.is_dir():
+                if dst_item.exists():
+                    shutil.rmtree(dst_item)
+                shutil.copytree(item, dst_item, symlinks=True)
+            else:
+                shutil.copy2(item, dst_item)
+
+    # Copy native libs ONLY if not already present in HyperOS product/system_ext/system lib64
+    src_lib64 = stage_dir / "lib64"
+    copied_libs: List[str] = []
+    if src_lib64.is_dir():
+        dst_lib64 = product_dir / "lib64"
+        dst_lib64.mkdir(parents=True, exist_ok=True)
+        existing_libs = set()
+        for existing_root in (
+            product_dir / "lib64",
+            build_dir / "system_ext" / "lib64",
+            build_dir / "system" / "system" / "lib64",
+        ):
+            if existing_root.is_dir():
+                existing_libs.update(p.name for p in existing_root.glob("*.so"))
+        for so_f in src_lib64.glob("*.so"):
+            if so_f.name not in existing_libs:
+                shutil.copy2(so_f, dst_lib64 / so_f.name)
+                copied_libs.append(so_f.name)
+
+    report_lines = [
+        "",
+        "=== Bê Camera gốc Meizu (Stock Flyme Camera) ===",
+        f"Apps đã cài vào /product : {', '.join(meta.get('apps', []))}",
+        f"MiuiCamera đã gỡ        : {', '.join(removed_xiaomi) if removed_xiaomi else 'không tìm thấy'}",
+        f"Permission XML          : {', '.join(meta.get('permissions', [])) or 'none'}",
+        f"Framework JAR bổ sung   : {', '.join(meta.get('frameworks', [])) or 'none'}",
+        f"Native lib64 bổ sung    : {len(copied_libs)} tệp",
+    ]
+    print("\n".join(report_lines))
+    _append_report(args.report, report_lines)
+
+
 def main():
     parser = argparse.ArgumentParser(description="HyperOS Meizu Lucky 08 ROM patching helper")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -764,6 +1212,25 @@ def main():
     p_sync.add_argument("--build-dir", required=True)
     p_sync.add_argument("--partition", required=True)
     p_sync.set_defaults(func=cmd_sync_fs_meta)
+
+    p_vb = sub.add_parser("patch-vendor-boot")
+    p_vb.add_argument("--input", required=True)
+    p_vb.add_argument("--output", required=True)
+    p_vb.add_argument("--magiskboot", required=True)
+    p_vb.add_argument("--work-dir", required=True)
+    p_vb.add_argument("--report", default="")
+    p_vb.set_defaults(func=cmd_patch_vendor_boot)
+
+    p_ecam = sub.add_parser("extract-meizu-camera")
+    p_ecam.add_argument("--stock-fs", required=True)
+    p_ecam.add_argument("--out-dir", required=True)
+    p_ecam.set_defaults(func=cmd_extract_meizu_camera)
+
+    p_icam = sub.add_parser("install-meizu-camera")
+    p_icam.add_argument("--stage-dir", required=True)
+    p_icam.add_argument("--build-dir", required=True)
+    p_icam.add_argument("--report", default="")
+    p_icam.set_defaults(func=cmd_install_meizu_camera)
 
     args = parser.parse_args()
     args.func(args)

@@ -1,13 +1,29 @@
 #!/bin/bash
 set -euo pipefail
 
+OS_NAME="$(uname -s)"
+ARCH_NAME="$(uname -m)"
+if [ "$OS_NAME" != "Linux" ] || [ "$ARCH_NAME" != "x86_64" ]; then
+    echo "LỖI: Bộ công cụ trong bin/ chỉ hỗ trợ Linux x86_64 (hiện tại: ${OS_NAME} ${ARCH_NAME})."
+    exit 1
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="$SCRIPT_DIR/bin"
 TMP_DIR="$SCRIPT_DIR/work_tools"
 mkdir -p "$BIN_DIR" "$TMP_DIR"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "=== Tự động tải bộ công cụ Linux x86_64 vào $BIN_DIR ==="
+# Đảm bảo các binary Linux x86_64 tải sẵn trong bin/ (kể cả commit từ Windows) có quyền thực thi
+chmod +x "$BIN_DIR"/* 2>/dev/null || true
+chmod -x \
+    "$BIN_DIR/update_metadata.proto" \
+    "$BIN_DIR/update_metadata_pb2.py" \
+    "$BIN_DIR/sdat2img.py" \
+    "$BIN_DIR/apktool.jar" \
+    "$BIN_DIR/.gitkeep" 2>/dev/null || true
+
+echo "=== Kiểm tra & bổ sung bộ công cụ Linux x86_64 trong $BIN_DIR ==="
 
 get_gh_asset() {
     local REPO="$1"
@@ -37,7 +53,7 @@ for asset in data.get("assets", []):
         print(asset["browser_download_url"])
         sys.exit(0)
 
-# Fallback: inspect recent releases if latest has no matching asset
+# Fallback: duyệt 5 release gần nhất nếu latest không có asset phù hợp
 req_all = urllib.request.Request(
     f"https://api.github.com/repos/{repo}/releases?per_page=5",
     headers=headers,
@@ -63,8 +79,8 @@ fetch_url() {
     curl -fsSL --retry 3 --retry-delay 2 "$URL" -o "$OUT"
 }
 
-# 1. payload-dumper-go
-if [ ! -x "$BIN_DIR/payload-dumper-go" ]; then
+# 1. payload-dumper-go (Linux x86_64)
+if [ ! -s "$BIN_DIR/payload-dumper-go" ]; then
     echo "-> Đang tải payload-dumper-go..."
     PD_URL=$(get_gh_asset "ssut/payload-dumper-go" "linux_amd64\.tar\.gz$")
     fetch_url "$PD_URL" "$TMP_DIR/pd.tar.gz"
@@ -73,8 +89,8 @@ if [ ! -x "$BIN_DIR/payload-dumper-go" ]; then
     find "$TMP_DIR/pd" -type f -name "payload-dumper-go" -exec cp -f {} "$BIN_DIR/payload-dumper-go" \;
 fi
 
-# 2. erofs-tools (extract.erofs, mkfs.erofs, dump.erofs)
-if [ ! -x "$BIN_DIR/extract.erofs" ] || [ ! -x "$BIN_DIR/mkfs.erofs" ] || [ ! -x "$BIN_DIR/dump.erofs" ]; then
+# 2. erofs-tools (extract.erofs, mkfs.erofs, dump.erofs - Linux x86_64)
+if [ ! -s "$BIN_DIR/extract.erofs" ] || [ ! -s "$BIN_DIR/mkfs.erofs" ] || [ ! -s "$BIN_DIR/dump.erofs" ]; then
     echo "-> Đang tải erofs-tools (extract.erofs, mkfs.erofs, dump.erofs)..."
     EROFS_URL=""
     for repo in "sekaiacg/erofs-tools" "sekaiacg/erofs-utils"; do
@@ -95,27 +111,36 @@ if [ ! -x "$BIN_DIR/extract.erofs" ] || [ ! -x "$BIN_DIR/mkfs.erofs" ] || [ ! -x
         fetch_url "$EROFS_URL" "$TMP_DIR/erofs.tar.gz"
         tar -xzf "$TMP_DIR/erofs.tar.gz" -C "$TMP_DIR/erofs"
     fi
-    for tool in extract.erofs mkfs.erofs dump.erofs fsck.erofs; do
+    for tool in extract.erofs mkfs.erofs dump.erofs; do
         FOUND=$(find "$TMP_DIR/erofs" -type f -name "$tool" | head -n 1 || true)
-        if [ -n "$FOUND" ]; then
-            cp -f "$FOUND" "$BIN_DIR/$tool"
-        fi
+        [ -n "$FOUND" ] && cp -f "$FOUND" "$BIN_DIR/$tool"
     done
 fi
 
-# 3. partition_tools (lpdump, simg2img, img2simg, lpmake, lpunpack)
-if [ ! -x "$BIN_DIR/simg2img" ] || [ ! -x "$BIN_DIR/lpdump" ]; then
-    echo "-> Đang tải partition_tools (lpdump, simg2img, img2simg, lpmake, lpunpack)..."
-    rm -rf "$TMP_DIR/ptools"
-    git clone --depth=1 https://github.com/Rprop/aosp15_partition_tools.git "$TMP_DIR/ptools"
-    for tool in lpmake lpdump lpunpack simg2img img2simg; do
-        if [ -f "$TMP_DIR/ptools/linux_glibc_x86_64/$tool" ]; then
-            cp -f "$TMP_DIR/ptools/linux_glibc_x86_64/$tool" "$BIN_DIR/$tool"
-        fi
-    done
+# 3. simg2img (Rprop/aosp15_partition_tools - Linux x86_64)
+if [ ! -s "$BIN_DIR/simg2img" ]; then
+    echo "-> Đang tải simg2img..."
+    if ! fetch_url "https://raw.githubusercontent.com/Rprop/aosp15_partition_tools/main/linux_glibc_x86_64/simg2img" "$BIN_DIR/simg2img" 2>/dev/null; then
+        rm -rf "$TMP_DIR/ptools"
+        git clone --depth=1 https://github.com/Rprop/aosp15_partition_tools.git "$TMP_DIR/ptools"
+        cp -f "$TMP_DIR/ptools/linux_glibc_x86_64/simg2img" "$BIN_DIR/simg2img"
+    fi
 fi
 
-# 4. avbtool (AOSP main branch, có fallback)
+# 4. magiskboot (Linux x86_64 từ Magisk APK)
+if [ ! -s "$BIN_DIR/magiskboot" ]; then
+    echo "-> Đang tải magiskboot từ Magisk release..."
+    MAGISK_URL=$(get_gh_asset "topjohnwu/Magisk" "Magisk-v.*\.apk$")
+    fetch_url "$MAGISK_URL" "$TMP_DIR/magisk.apk"
+    if unzip -l "$TMP_DIR/magisk.apk" | grep -q "lib/x86_64/libmagiskboot.so"; then
+        unzip -p "$TMP_DIR/magisk.apk" lib/x86_64/libmagiskboot.so > "$BIN_DIR/magiskboot"
+    else
+        echo "LỖI: Không tìm thấy lib/x86_64/libmagiskboot.so trong Magisk APK!"
+        exit 1
+    fi
+fi
+
+# 5. avbtool (AOSP main branch, có fallback)
 if [ ! -s "$BIN_DIR/avbtool" ]; then
     echo "-> Đang tải avbtool từ AOSP..."
     if curl -fsSL --retry 3 "https://android.googlesource.com/platform/external/avb/+/refs/heads/main/avbtool.py?format=TEXT" \
@@ -130,31 +155,22 @@ if [ ! -s "$BIN_DIR/avbtool" ]; then
     fi
 fi
 
-# 5. magiskboot (dùng kiểm tra kernel version trong boot.img)
-if [ ! -x "$BIN_DIR/magiskboot" ]; then
-    echo "-> Đang tải magiskboot từ Magisk release..."
-    MAGISK_URL=$(get_gh_asset "topjohnwu/Magisk" "Magisk-v.*\.apk$")
-    fetch_url "$MAGISK_URL" "$TMP_DIR/magisk.apk"
-    if unzip -l "$TMP_DIR/magisk.apk" | grep -q "lib/x86_64/libmagiskboot.so"; then
-        unzip -p "$TMP_DIR/magisk.apk" lib/x86_64/libmagiskboot.so > "$BIN_DIR/magiskboot"
-    else
-        echo "LỖI: Không tìm thấy lib/x86_64/libmagiskboot.so trong Magisk APK!"
-        exit 1
-    fi
-fi
-
-# 6. AOSP update_metadata.proto -> update_metadata_pb2.py (cho inspect & build payload.bin)
+# 6. AOSP update_metadata.proto -> update_metadata_pb2.py
 if [ ! -s "$BIN_DIR/update_metadata_pb2.py" ]; then
-    echo "-> Đang tải và biên dịch AOSP update_metadata.proto..."
-    if curl -fsSL --retry 3 "https://android.googlesource.com/platform/system/update_engine/+/refs/heads/main/update_metadata.proto?format=TEXT" \
-        | base64 -d > "$BIN_DIR/update_metadata.proto" && grep -q "DeltaArchiveManifest" "$BIN_DIR/update_metadata.proto"; then
-        echo "   Đã tải update_metadata.proto từ AOSP main."
-    elif curl -fsSL --retry 3 "https://android.googlesource.com/platform/system/update_engine/+/HEAD/update_metadata.proto?format=TEXT" \
-        | base64 -d > "$BIN_DIR/update_metadata.proto" && grep -q "DeltaArchiveManifest" "$BIN_DIR/update_metadata.proto"; then
-        echo "   Đã tải update_metadata.proto từ AOSP HEAD."
+    if [ ! -s "$BIN_DIR/update_metadata.proto" ]; then
+        echo "-> Đang tải AOSP update_metadata.proto..."
+        if curl -fsSL --retry 3 "https://android.googlesource.com/platform/system/update_engine/+/refs/heads/main/update_metadata.proto?format=TEXT" \
+            | base64 -d > "$BIN_DIR/update_metadata.proto" && grep -q "DeltaArchiveManifest" "$BIN_DIR/update_metadata.proto"; then
+            echo "   Đã tải update_metadata.proto từ AOSP main."
+        elif curl -fsSL --retry 3 "https://android.googlesource.com/platform/system/update_engine/+/HEAD/update_metadata.proto?format=TEXT" \
+            | base64 -d > "$BIN_DIR/update_metadata.proto" && grep -q "DeltaArchiveManifest" "$BIN_DIR/update_metadata.proto"; then
+            echo "   Đã tải update_metadata.proto từ AOSP HEAD."
+        else
+            echo "   Fallback tải update_metadata.proto từ LineageOS mirror..."
+            fetch_url "https://raw.githubusercontent.com/LineageOS/android_system_update_engine/lineage-22.1/update_metadata.proto" "$BIN_DIR/update_metadata.proto"
+        fi
     else
-        echo "   Fallback tải update_metadata.proto từ LineageOS mirror..."
-        fetch_url "https://raw.githubusercontent.com/LineageOS/android_system_update_engine/lineage-22.1/update_metadata.proto" "$BIN_DIR/update_metadata.proto"
+        echo "-> Dùng sẵn $BIN_DIR/update_metadata.proto để biên dịch..."
     fi
     protoc --proto_path="$BIN_DIR" --python_out="$BIN_DIR" "$BIN_DIR/update_metadata.proto"
 fi
@@ -165,20 +181,38 @@ if [ ! -s "$BIN_DIR/sdat2img.py" ]; then
     fetch_url "https://raw.githubusercontent.com/xpirt/sdat2img/master/sdat2img.py" "$BIN_DIR/sdat2img.py"
 fi
 
-chmod +x "$BIN_DIR"/* 2>/dev/null || true
-chmod -x "$BIN_DIR/update_metadata.proto" "$BIN_DIR/update_metadata_pb2.py" "$BIN_DIR/.gitkeep" 2>/dev/null || true
+# 8. apktool.jar (tự động tải để vá framework/services JAR hỗ trợ Android 15/16)
+if [ ! -s "$BIN_DIR/apktool.jar" ]; then
+    echo "-> Đang tải apktool.jar từ iBotPeaches/Apktool..."
+    APKTOOL_URL=$(get_gh_asset "iBotPeaches/Apktool" "^apktool_.*\.jar$")
+    fetch_url "$APKTOOL_URL" "$BIN_DIR/apktool.jar"
+fi
 
-echo "=== Kiểm tra các công cụ hệ thống ==="
-for sys_tool in aria2c curl unzip zip file strings brotli aapt protoc python3 gdown git rclone; do
+chmod +x "$BIN_DIR"/* 2>/dev/null || true
+chmod -x \
+    "$BIN_DIR/update_metadata.proto" \
+    "$BIN_DIR/update_metadata_pb2.py" \
+    "$BIN_DIR/sdat2img.py" \
+    "$BIN_DIR/apktool.jar" \
+    "$BIN_DIR/.gitkeep" 2>/dev/null || true
+
+echo "=== Kiểm tra các công cụ hệ thống bắt buộc ==="
+for sys_tool in curl unzip file strings aapt protoc python3 java; do
     if ! command -v "$sys_tool" >/dev/null 2>&1; then
         echo "LỖI: Thiếu công cụ hệ thống '$sys_tool' trong PATH!"
+        echo "-> Cài nhanh trên Ubuntu/Debian: sudo apt-get install -y aria2 curl unzip file binutils brotli aapt protobuf-compiler python3-protobuf openjdk-17-jre-headless"
         exit 1
     fi
 done
+for opt_tool in aria2c brotli gdown; do
+    if ! command -v "$opt_tool" >/dev/null 2>&1; then
+        echo "CẢNH BÁO: Không có '$opt_tool' (tùy chọn — chỉ cần khi tải đa luồng / giải *.new.dat.br / tải Google Drive)."
+    fi
+done
 
-echo "=== Kiểm tra các tool trong bin/ ==="
+echo "=== Kiểm tra các tool Linux x86_64 trong bin/ ==="
 ls -lh "$BIN_DIR"
-for req in payload-dumper-go extract.erofs mkfs.erofs simg2img lpdump magiskboot; do
+for req in payload-dumper-go extract.erofs mkfs.erofs simg2img magiskboot; do
     if [ ! -s "$BIN_DIR/$req" ] || [ ! -x "$BIN_DIR/$req" ]; then
         echo "LỖI: Thiếu hoặc không thể thực thi tool '$req' trong $BIN_DIR!"
         exit 1
@@ -188,9 +222,9 @@ for req in payload-dumper-go extract.erofs mkfs.erofs simg2img lpdump magiskboot
         exit 1
     fi
 done
-for req_py in avbtool update_metadata_pb2.py sdat2img.py; do
+for req_py in avbtool update_metadata_pb2.py sdat2img.py apktool.jar; do
     if [ ! -s "$BIN_DIR/$req_py" ]; then
-        echo "LỖI: Thiếu script '$req_py' trong $BIN_DIR!"
+        echo "LỖI: Thiếu tệp '$req_py' trong $BIN_DIR!"
         exit 1
     fi
 done
@@ -199,6 +233,7 @@ if [ ! -s "$BIN_DIR/dump.erofs" ]; then
 fi
 
 python3 "$BIN_DIR/avbtool" version
+java -jar "$BIN_DIR/apktool.jar" --version
 python3 - "$BIN_DIR" <<'PYEOF'
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -208,4 +243,4 @@ assert hasattr(m, "dynamic_partition_metadata")
 print("Kiểm tra update_metadata_pb2.py: OK")
 PYEOF
 
-echo "=== Tất cả tool đã sẵn sàng! ==="
+echo "=== Tất cả tool Linux x86_64 đã sẵn sàng! ==="
