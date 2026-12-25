@@ -21,6 +21,7 @@ chmod -x \
     "$BIN_DIR/update_metadata_pb2.py" \
     "$BIN_DIR/sdat2img.py" \
     "$BIN_DIR/apktool.jar" \
+    "$BIN_DIR/APKEditor.jar" \
     "$BIN_DIR/.gitkeep" 2>/dev/null || true
 
 echo "=== Kiểm tra các công cụ hệ thống bắt buộc ==="
@@ -209,12 +210,20 @@ if [ ! -s "$BIN_DIR/apktool.jar" ]; then
     fetch_url "$APKTOOL_URL" "$BIN_DIR/apktool.jar"
 fi
 
+# 9. APKEditor.jar (REAndroid/APKEditor - vá raw DEX cho PowerKeeper, MiuiSystemUI, MIUIFrequentPhrase)
+if [ ! -s "$BIN_DIR/APKEditor.jar" ]; then
+    echo "-> Đang tải APKEditor.jar từ REAndroid/APKEditor..."
+    APKEDITOR_URL=$(get_gh_asset "REAndroid/APKEditor" "^APKEditor.*\.jar$")
+    fetch_url "$APKEDITOR_URL" "$BIN_DIR/APKEditor.jar"
+fi
+
 chmod +x "$BIN_DIR"/* 2>/dev/null || true
 chmod -x \
     "$BIN_DIR/update_metadata.proto" \
     "$BIN_DIR/update_metadata_pb2.py" \
     "$BIN_DIR/sdat2img.py" \
     "$BIN_DIR/apktool.jar" \
+    "$BIN_DIR/APKEditor.jar" \
     "$BIN_DIR/.gitkeep" 2>/dev/null || true
 
 echo "=== Kiểm tra các tool Linux x86_64 trong bin/ ==="
@@ -229,7 +238,7 @@ for req in payload-dumper-go extract.erofs mkfs.erofs simg2img magiskboot; do
         exit 1
     fi
 done
-for req_py in avbtool update_metadata_pb2.py sdat2img.py apktool.jar; do
+for req_py in avbtool update_metadata_pb2.py sdat2img.py apktool.jar APKEditor.jar; do
     if [ ! -s "$BIN_DIR/$req_py" ]; then
         echo "LỖI: Thiếu tệp '$req_py' trong $BIN_DIR!"
         exit 1
@@ -241,6 +250,7 @@ fi
 
 python3 "$BIN_DIR/avbtool" version
 java -jar "$BIN_DIR/apktool.jar" --version
+unzip -tq "$BIN_DIR/APKEditor.jar" && echo "Kiểm tra APKEditor.jar: OK"
 python3 - "$BIN_DIR" <<'PYEOF'
 import sys
 sys.path.insert(0, sys.argv[1])

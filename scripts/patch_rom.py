@@ -121,6 +121,14 @@ def cmd_detect_version(args):
         or merged_props.get("ro.product.system.device")
         or port_ota_meta.get("pre-device", "")
     )
+    mod_device = merged_props.get("ro.product.mod_device", "").lower()
+    miui_region = merged_props.get("ro.miui.region", "").upper()
+    if "_global" in mod_device or re.search(r"(MIXM|EUXM|INXM|IDXM|RUXM|TWXM|TRXM)$", hyperos_version):
+        port_region = "Global"
+    elif miui_region and miui_region != "CN" and "CNXM" not in hyperos_version:
+        port_region = "Global"
+    else:
+        port_region = "China"
 
     lines = [
         f"HYPEROS_VERSION={sh_quote(hyperos_version)}",
@@ -129,11 +137,15 @@ def cmd_detect_version(args):
         f"PORT_SECURITY_PATCH={sh_quote(port_patch)}",
         f"PORT_FINGERPRINT={sh_quote(port_fingerprint)}",
         f"PORT_DEVICE={sh_quote(port_device)}",
+        f"PORT_REGION={sh_quote(port_region)}",
     ]
     out_path = Path(args.out_env)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"[detect-version] HYPEROS_VERSION={hyperos_version} (Android {port_release}, SDK {port_sdk}, device={port_device})")
+    print(
+        f"[detect-version] HYPEROS_VERSION={hyperos_version} "
+        f"(Android {port_release}, SDK {port_sdk}, device={port_device}, region={port_region})"
+    )
 
 
 def _collect_vintf_hals(vintf_dirs: List[Path], require_only: bool = False) -> Set[str]:
@@ -716,6 +728,16 @@ def cmd_apply_props(args):
         print(f"[apply-props] Đã áp dụng vào product/etc/build.prop: {updates}")
     else:
         print("[apply-props] Không có prop bổ sung cần áp dụng.")
+
+    if args.enable_gmscore:
+        sys_prop = build_dir / "system" / "system" / "build.prop"
+        if not sys_prop.is_file():
+            sys_prop = build_dir / "system" / "build.prop"
+        if sys_prop.is_file():
+            _set_or_append_props(sys_prop, {"ro.miui.has_gmscore": "1"})
+            _replace_existing_props_only(product_prop, {"ro.miui.has_gmscore": "1"})
+            _replace_existing_props_only(build_dir / "system_ext" / "etc" / "build.prop", {"ro.miui.has_gmscore": "1"})
+            print(f"[apply-props] Đã bật ro.miui.has_gmscore=1 trong {sys_prop.relative_to(build_dir)}")
 
 
 def _escape_selinux_path(path_str: str) -> str:
@@ -1378,6 +1400,7 @@ def main():
     p_prop.add_argument("--build-dir", required=True)
     p_prop.add_argument("--lcd-density", default="")
     p_prop.add_argument("--debug-props", action="store_true")
+    p_prop.add_argument("--enable-gmscore", action="store_true")
     p_prop.set_defaults(func=cmd_apply_props)
 
     p_sync = sub.add_parser("sync-fs-meta")

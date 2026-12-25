@@ -18,11 +18,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKDIR="$SCRIPT_DIR/work"
 BIN_DIR="$SCRIPT_DIR/bin"
 SCRIPTS_DIR="$SCRIPT_DIR/scripts"
+MODS_DIR="$SCRIPT_DIR/mods"
 DEV_DIR="$SCRIPT_DIR/devices/lucky08"
 OUT_DIR="$SCRIPT_DIR/out"
 
 ENABLE_DEBUG_PROPS="${ENABLE_DEBUG_PROPS:-true}"
 ENABLE_DEBLOAT="${ENABLE_DEBLOAT:-true}"
+ENABLE_BRICKOS_MODS="${ENABLE_BRICKOS_MODS:-true}"
+GOOGLE_VELVET_CTS_URL="${GOOGLE_VELVET_CTS_URL:-https://github.com/18xjul08/BrickOS_autobuild/releases/download/abc/GoogleVelvet_CTS.apk}"
 PAYLOAD_COMPRESSION="${PAYLOAD_COMPRESSION:-xz}"
 PAYLOAD_XZ_PRESET="${PAYLOAD_XZ_PRESET:-2}"
 DEVICE_NAME="${DEVICE_NAME:-Lucky08}"
@@ -550,7 +553,82 @@ sudo python3 "$SCRIPTS_DIR/patch_rom.py" patch-vndk \
 # Dọn sạch base_fs sau khi xong compat-check và patch-vndk để giải phóng dung lượng
 sudo rm -rf "$WORKDIR/base_fs"
 
-# 5e. Áp dụng build.prop (LCD density nếu cấu hình + bật USB debugging sớm mặc định)
+# 5e. Áp dụng BrickOS Universal Mods (GMS Services + Gboard + PackageInstaller mod + Privapp Whitelist)
+APPLY_GMSCORE=false
+if [ "$ENABLE_BRICKOS_MODS" = "true" ] && [ -d "$MODS_DIR" ]; then
+    echo "-> Áp dụng BrickOS Universal Mods (region=${PORT_REGION:-China}, Android=${PORT_ANDROID_RELEASE:-16})..."
+    if [ "${PORT_REGION:-China}" = "China" ]; then
+        if [ -d "$MODS_DIR/gmsservices" ]; then
+            echo "   + Cài đặt GMS Services, Play Store (Phonesky) & Gboard (LatinIMEGooglePrebuilt)..."
+            sudo cp -a "$MODS_DIR/gmsservices/product/." "$WORKDIR/build/product/"
+            sudo cp -a "$MODS_DIR/gmsservices/system_ext/." "$WORKDIR/build/system_ext/"
+            MAPS_VER="A15"
+            if [ "${PORT_ANDROID_RELEASE:-16}" = "14" ]; then
+                MAPS_VER="A14"
+            fi
+            if [ -d "$MODS_DIR/gmsservices/maps/$MAPS_VER/framework" ]; then
+                sudo mkdir -p "$WORKDIR/build/product/framework"
+                sudo cp -a "$MODS_DIR/gmsservices/maps/$MAPS_VER/framework/." "$WORKDIR/build/product/framework/"
+            fi
+            # Tải thêm GoogleVelvet_CTS.apk (Circle to Search / Google App) nếu có sẵn trên release
+            if [ -n "$GOOGLE_VELVET_CTS_URL" ]; then
+                VELVET_TMP="$WORKDIR/GoogleVelvet_CTS.apk"
+                rm -f "$VELVET_TMP" "${VELVET_TMP}.aria2"
+                if command -v aria2c >/dev/null 2>&1; then
+                    aria2c -q -x8 -s8 --max-tries=3 --retry-wait=2 --allow-overwrite=true \
+                        -d "$WORKDIR" -o "GoogleVelvet_CTS.apk" "$GOOGLE_VELVET_CTS_URL" 2>/dev/null \
+                        || curl -fsSL --retry 2 -o "$VELVET_TMP" "$GOOGLE_VELVET_CTS_URL" 2>/dev/null || true
+                else
+                    curl -fsSL --retry 2 -o "$VELVET_TMP" "$GOOGLE_VELVET_CTS_URL" 2>/dev/null || true
+                fi
+                if [ -s "$VELVET_TMP" ] && unzip -tq "$VELVET_TMP" >/dev/null 2>&1; then
+                    sudo mkdir -p "$WORKDIR/build/product/priv-app/GoogleVelvet_CTS"
+                    sudo cp -f "$VELVET_TMP" "$WORKDIR/build/product/priv-app/GoogleVelvet_CTS/GoogleVelvet_CTS.apk"
+                    echo "   + Đã tải & cài GoogleVelvet_CTS.apk ($(du -h "$VELVET_TMP" | cut -f1))"
+                else
+                    echo "   CẢNH BÁO: Không tải được GoogleVelvet_CTS.apk (bỏ qua, GMS lõi vẫn đầy đủ)."
+                fi
+                rm -f "$VELVET_TMP" "${VELVET_TMP}.aria2"
+            fi
+            APPLY_GMSCORE=true
+        fi
+
+        if [ -f "$MODS_DIR/packageinstaller/MIUIPackageInstaller.apk" ]; then
+            echo "   + Thay thế MIUIPackageInstaller bản mod..."
+            sudo rm -rf "$WORKDIR/build/product/priv-app/MIUIPackageInstaller"
+            sudo mkdir -p "$WORKDIR/build/product/priv-app/MIUIPackageInstaller" "$WORKDIR/build/product/etc/permissions"
+            sudo cp -f "$MODS_DIR/packageinstaller/MIUIPackageInstaller.apk" \
+                "$WORKDIR/build/product/priv-app/MIUIPackageInstaller/MIUIPackageInstaller.apk"
+            if [ -f "$MODS_DIR/packageinstaller/privapp_whitelist_kashi.pkginstaller.xml" ]; then
+                sudo cp -f "$MODS_DIR/packageinstaller/privapp_whitelist_kashi.pkginstaller.xml" \
+                    "$WORKDIR/build/product/etc/permissions/"
+            fi
+        fi
+    else
+        if [ -f "$MODS_DIR/packageinstaller/GooglePackageInstaller.apk" ]; then
+            echo "   + Thay thế GooglePackageInstaller bản mod (Global ROM)..."
+            SYS_ROOT="$WORKDIR/build/system/system"
+            [ -d "$SYS_ROOT" ] || SYS_ROOT="$WORKDIR/build/system"
+            sudo rm -rf "$SYS_ROOT/priv-app/GooglePackageInstaller"
+            sudo mkdir -p "$SYS_ROOT/priv-app/GooglePackageInstaller" "$SYS_ROOT/etc/permissions"
+            sudo cp -f "$MODS_DIR/packageinstaller/GooglePackageInstaller.apk" \
+                "$SYS_ROOT/priv-app/GooglePackageInstaller/GooglePackageInstaller.apk"
+            if [ -f "$MODS_DIR/packageinstaller/privapp_whitelist_kashi.pkginstaller.xml" ]; then
+                sudo cp -f "$MODS_DIR/packageinstaller/privapp_whitelist_kashi.pkginstaller.xml" \
+                    "$SYS_ROOT/etc/permissions/"
+            fi
+        fi
+    fi
+
+    if [ -f "$MODS_DIR/privapp_whitelist_hyperos.xml" ]; then
+        sudo mkdir -p "$WORKDIR/build/product/etc/permissions"
+        sudo cp -f "$MODS_DIR/privapp_whitelist_hyperos.xml" \
+            "$WORKDIR/build/product/etc/permissions/privapp_whitelist_hyperos.xml"
+        echo "   + Đã thêm privapp_whitelist_hyperos.xml"
+    fi
+fi
+
+# 5f. Áp dụng build.prop (LCD density nếu cấu hình + bật USB debugging sớm + ro.miui.has_gmscore=1)
 PROP_ARGS=(--build-dir "$WORKDIR/build")
 if [ -n "${LCD_DENSITY:-}" ]; then
     PROP_ARGS+=(--lcd-density "$LCD_DENSITY")
@@ -558,16 +636,21 @@ fi
 if [ "$ENABLE_DEBUG_PROPS" = "true" ]; then
     PROP_ARGS+=(--debug-props)
 fi
+if [ "$APPLY_GMSCORE" = "true" ]; then
+    PROP_ARGS+=(--enable-gmscore)
+fi
 sudo python3 "$SCRIPTS_DIR/patch_rom.py" apply-props "${PROP_ARGS[@]}"
 
-# 5f. Vá Framework tương thích HyperOS (apktool) & cấu hình device_features cho Lucky 08
+# 5g. Vá Framework, CorePatch, Notification Fix (xBuild/PowerKeeper/SystemUI), Gboard & device_features
 sudo env "PATH=$PATH" python3 "$SCRIPTS_DIR/patch_framework.py" \
     --build-dir "$WORKDIR/build" \
     --apktool "$BIN_DIR/apktool.jar" \
+    --apkeditor "$BIN_DIR/APKEditor.jar" \
+    --region "${PORT_REGION:-China}" \
     --report "$DEV_DIR/compat_report.txt"
 sudo chown "$(id -u):$(id -g)" "$DEV_DIR/compat_report.txt" 2>/dev/null || true
 
-# 5g. Bê Camera gốc Meizu vào /product và gỡ MiuiCamera không tương thích
+# 5h. Bê Camera gốc Meizu vào /product và gỡ MiuiCamera không tương thích
 if [ -d "$WORKDIR/meizu_camera" ]; then
     sudo python3 "$SCRIPTS_DIR/patch_rom.py" install-meizu-camera \
         --stage-dir "$WORKDIR/meizu_camera" \
@@ -577,7 +660,7 @@ if [ -d "$WORKDIR/meizu_camera" ]; then
     sudo rm -rf "$WORKDIR/meizu_camera"
 fi
 
-# 5h. Áp dụng Overlay phần cứng (extracted trước, overlay người dùng tùy chỉnh ghi đè sau)
+# 5i. Áp dụng Overlay phần cứng (extracted trước, overlay người dùng tùy chỉnh ghi đè sau)
 sudo mkdir -p "$WORKDIR/build/product/overlay"
 if [ -d "$DEV_DIR/extracted/overlay" ]; then
     sudo find "$DEV_DIR/extracted/overlay" -maxdepth 2 -type f -name "*.apk" \
@@ -588,7 +671,7 @@ if [ -d "$DEV_DIR/overlay" ]; then
         -exec cp -f {} "$WORKDIR/build/product/overlay/" \;
 fi
 
-# 5i. Áp dụng DisplayConfig từ Stock (nếu người dùng chưa cung cấp bản tùy chỉnh trong fixes/)
+# 5j. Áp dụng DisplayConfig từ Stock (nếu người dùng chưa cung cấp bản tùy chỉnh trong fixes/)
 if [ -d "$DEV_DIR/extracted/displayconfig" ] && [ -n "$(find "$DEV_DIR/extracted/displayconfig" -type f -print -quit 2>/dev/null)" ]; then
     if [ ! -d "$DEV_DIR/fixes/product/etc/displayconfig" ]; then
         sudo mkdir -p "$WORKDIR/build/product/etc/displayconfig"
@@ -596,7 +679,7 @@ if [ -d "$DEV_DIR/extracted/displayconfig" ] && [ -n "$(find "$DEV_DIR/extracted
     fi
 fi
 
-# 5j. Áp dụng các bản vá tùy chỉnh của người dùng trong devices/lucky08/fixes/
+# 5k. Áp dụng các bản vá tùy chỉnh của người dùng trong devices/lucky08/fixes/
 if [ -d "$DEV_DIR/fixes" ]; then
     for sub in system system_ext product; do
         if [ -d "$DEV_DIR/fixes/$sub" ] && [ -d "$WORKDIR/build/$sub" ]; then
