@@ -56,9 +56,8 @@ MIFinance
 MIUINewHome
 mab
 MIUIReporter
-# Giữ lại bàn phím Sogou để có bàn phím ở lần boot đầu
-# SogouIME
-# SogouInput
+SogouIME
+SogouInput
 ThirdAppAssistant
 VoiceAssistAndroidT
 VoiceTrigger

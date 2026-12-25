@@ -8,6 +8,8 @@
 *.proto text eol=lf
 *.bat text eol=crlf
 *.jar binary
+*.apk binary
+*.der binary
 bin/* binary
 bin/.gitkeep text eol=lf
 bin/*.py text eol=lf
