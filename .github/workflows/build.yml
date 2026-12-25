@@ -1,14 +1,14 @@
-name: HyperOS Port Auto-Build (Meizu Lucky 08)
+name: HyperOS Port Auto-Build
 
 on:
   workflow_dispatch:
     inputs:
       base_url:
-        description: 'Link Base ROM Flyme (Server Flyme/Meizu / GDrive / Pixeldrain / HuggingFace / Direct)'
+        description: 'Base ROM:'
         required: true
         type: string
       port_url:
-        description: 'Link Port ROM HyperOS (GDrive / Pixeldrain / HuggingFace / Direct)'
+        description: 'Rort ROM:'
         required: true
         type: string
 
@@ -38,7 +38,10 @@ jobs:
       - name: Checkout toolbuild source
         uses: actions/checkout@v4
         with:
+          repository: 18xjul08/HyperOSMeizuLucky08
+          token: ${{ secrets.GH_TOKEN }}
           lfs: true
+
 
       - name: Set up Time
         run: |
@@ -62,7 +65,7 @@ jobs:
 
       - name: Build HyperOS Port ROM
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
           BASE_URL: ${{ inputs.base_url }}
           PORT_URL: ${{ inputs.port_url }}
         run: |
