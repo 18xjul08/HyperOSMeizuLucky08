@@ -298,13 +298,10 @@ group_name = groups[0]["name"] if groups else info.get("dp_info_txt", {}).get("s
 group_size = str(groups[0]["size"]) if groups else info.get("dp_info_txt", {}).get(f"super_{group_name}_group_size", "0")
 pre_device = (info.get("ota_metadata") or {}).get("pre-device", "lucky08")
 
-# Chỉ bung các phân vùng động cần thiết + boot/vbmeta (KHÔNG đụng tới firmware xbl/abl/tz/modem/dsp)
-# Có bung tạm system để trích xuất Camera gốc Meizu nếu Camera nằm ở /system, rồi xóa ngay trước khi tải Port ROM
-boot_avb = ["boot", "init_boot", "vendor_boot", "dtbo", "vbmeta", "vbmeta_system", "vbmeta_vendor"]
-want = []
-for p in dyn_parts + ["system", "system_ext", "product", "vendor", "odm", "vendor_dlkm", "odm_dlkm", "system_dlkm"] + boot_avb:
-    if p in avail_set and p not in want:
-        want.append(p)
+# Bung TOÀN BỘ phân vùng từ Base ROM Flyme (bao gồm firmware abl/xbl/tz/modem/dsp/recovery,
+# phân vùng động vendor/odm/*_dlkm, boot/vendor_boot/dtbo, vbmeta* và tạm system/product/system_ext
+# để trích xuất Camera gốc Meizu, Overlay, DisplayConfig, VINTF rồi xóa 3 ảnh OS gốc sau đó)
+want = list(avail)
 
 # Các phân vùng động cần giữ nguyên từ Stock Flyme (tất cả trừ system, system_ext, product)
 stock_keep_dyn = [p for p in dyn_parts if p not in ("system", "system_ext", "product") and p in avail_set]
@@ -312,7 +309,11 @@ if not stock_keep_dyn:
     stock_keep_dyn = [p for p in ("vendor", "odm", "vendor_dlkm", "odm_dlkm", "system_dlkm") if p in avail_set]
 
 stock_boot_keep = [p for p in ("boot", "init_boot", "vendor_boot", "dtbo") if p in avail_set]
-stock_vbmeta_keep = [p for p in ("vbmeta", "vbmeta_system", "vbmeta_vendor") if p in avail_set]
+stock_vbmeta_keep = [p for p in avail if p == "vbmeta" or p.startswith("vbmeta_")]
+
+# Tất cả các phân vùng firmware & hệ thống còn lại của Flyme (abl, xbl, tz, hyp, aop, modem, dsp, recovery, ...)
+handled = set(["system", "system_ext", "product"] + stock_keep_dyn + stock_boot_keep + stock_vbmeta_keep)
+stock_fw_keep = [p for p in avail if p not in handled]
 
 print(f"BASE_HAS_PAYLOAD={shlex.quote(has_payload)}")
 print(f"BASE_HAS_NEW_DAT_BR={shlex.quote(has_br)}")
@@ -323,6 +324,7 @@ print(f"BASE_DUMP_LIST={shlex.quote(','.join(want))}")
 print(f"STOCK_KEEP_DYN={shlex.quote(' '.join(stock_keep_dyn))}")
 print(f"STOCK_BOOT_KEEP={shlex.quote(' '.join(stock_boot_keep))}")
 print(f"STOCK_VBMETA_KEEP={shlex.quote(' '.join(stock_vbmeta_keep))}")
+print(f"STOCK_FW_KEEP={shlex.quote(' '.join(stock_fw_keep))}")
 PYEOF
 )"
 
@@ -331,8 +333,8 @@ if [ "$BASE_HAS_PAYLOAD" = "true" ]; then
         echo "LỖI: Không tìm thấy phân vùng Android hợp lệ trong Base ROM payload.bin!"
         exit 1
     fi
-    echo "-> Bung các phân vùng cần thiết từ Flyme payload.bin: $BASE_DUMP_LIST"
-    "$BIN_DIR/payload-dumper-go" -p "$BASE_DUMP_LIST" -o "$WORKDIR/base" "$WORKDIR/base.zip"
+    echo "-> Bung toàn bộ phân vùng từ Flyme payload.bin: $BASE_DUMP_LIST"
+    "$BIN_DIR/payload-dumper-go" -o "$WORKDIR/base" "$WORKDIR/base.zip"
 elif [ "$BASE_HAS_NEW_DAT_BR" = "true" ]; then
     echo "-> Phát hiện định dạng *.new.dat.br trong Flyme zip, giải nén qua brotli + sdat2img..."
     mkdir -p "$WORKDIR/base_br"
@@ -348,12 +350,12 @@ elif [ "$BASE_HAS_NEW_DAT_BR" = "true" ]; then
             "$WORKDIR/base/${part}.img"
         rm -f "$WORKDIR/base_br/${part}.new.dat"
     done
-    for img in boot init_boot vendor_boot dtbo vbmeta vbmeta_system vbmeta_vendor; do
-        FOUND=$(find "$WORKDIR/base_br" -maxdepth 2 -type f -name "${img}.img" -print -quit 2>/dev/null || true)
-        if [ -n "$FOUND" ]; then
-            mv -f "$FOUND" "$WORKDIR/base/${img}.img"
+    while IFS= read -r -d '' found_img; do
+        base_name=$(basename "$found_img")
+        if [ ! -f "$WORKDIR/base/$base_name" ]; then
+            mv -f "$found_img" "$WORKDIR/base/$base_name"
         fi
-    done
+    done < <(find "$WORKDIR/base_br" -maxdepth 3 -type f -name "*.img" -print0 2>/dev/null)
     rm -rf "$WORKDIR/base_br"
     STOCK_KEEP_DYN=""
     for p in vendor odm vendor_dlkm odm_dlkm system_dlkm; do
@@ -368,10 +370,19 @@ elif [ "$BASE_HAS_NEW_DAT_BR" = "true" ]; then
         fi
     done
     STOCK_VBMETA_KEEP=""
-    for p in vbmeta vbmeta_system vbmeta_vendor; do
-        if [ -f "$WORKDIR/base/${p}.img" ]; then
-            STOCK_VBMETA_KEEP="$STOCK_VBMETA_KEEP $p"
+    for vf in "$WORKDIR/base"/vbmeta*.img; do
+        if [ -f "$vf" ]; then
+            STOCK_VBMETA_KEEP="$STOCK_VBMETA_KEEP $(basename "$vf" .img)"
         fi
+    done
+    STOCK_FW_KEEP=""
+    for ff in "$WORKDIR/base"/*.img; do
+        [ -f "$ff" ] || continue
+        pname=$(basename "$ff" .img)
+        case " system system_ext product $STOCK_KEEP_DYN $STOCK_BOOT_KEEP $STOCK_VBMETA_KEEP " in
+            *" $pname "*) ;;
+            *) STOCK_FW_KEEP="$STOCK_FW_KEEP $pname" ;;
+        esac
     done
 else
     echo "LỖI: File Base ROM Flyme không chứa payload.bin hay *.new.dat.br!"
@@ -716,7 +727,7 @@ done
 sudo rm -rf "$WORKDIR/build"
 show_disk
 
-echo "=== [7/8] Chuẩn bị phân vùng Stock (Vendor/ODM/DLKM/Boot), vá vendor_boot & vbmeta ==="
+echo "=== [7/8] Chuẩn bị phân vùng Stock (Vendor/ODM/DLKM/Boot/Firmware Flyme), vá vendor_boot & vbmeta ==="
 PAYLOAD_PARTITIONS=()
 for part in system system_ext product; do
     if [ -f "$WORKDIR/repack/${part}.img" ]; then
@@ -729,6 +740,14 @@ if [ ${#PAYLOAD_PARTITIONS[@]} -eq 0 ]; then
 fi
 
 for part in $STOCK_KEEP_DYN; do
+    if [ -f "$WORKDIR/base/${part}.img" ]; then
+        mv -f "$WORKDIR/base/${part}.img" "$WORKDIR/repack/${part}.img"
+        PAYLOAD_PARTITIONS+=("$part")
+    fi
+done
+
+# Giữ nguyên toàn bộ phân vùng firmware gốc của Flyme (abl, xbl, xbl_config, tz, hyp, aop, modem, dsp, recovery, ...)
+for part in $STOCK_FW_KEEP; do
     if [ -f "$WORKDIR/base/${part}.img" ]; then
         mv -f "$WORKDIR/base/${part}.img" "$WORKDIR/repack/${part}.img"
         PAYLOAD_PARTITIONS+=("$part")
