@@ -23,6 +23,24 @@ chmod -x \
     "$BIN_DIR/apktool.jar" \
     "$BIN_DIR/.gitkeep" 2>/dev/null || true
 
+echo "=== Kiểm tra các công cụ hệ thống bắt buộc ==="
+for sys_tool in curl unzip file strings aapt protoc python3 java; do
+    if ! command -v "$sys_tool" >/dev/null 2>&1; then
+        echo "LỖI: Thiếu công cụ hệ thống '$sys_tool' trong PATH!"
+        echo "-> Cài nhanh trên Ubuntu/Debian: sudo apt-get install -y aria2 curl unzip file binutils brotli aapt protobuf-compiler python3-protobuf openjdk-17-jre-headless"
+        exit 1
+    fi
+done
+for opt_tool in aria2c brotli gdown; do
+    if ! command -v "$opt_tool" >/dev/null 2>&1; then
+        echo "CẢNH BÁO: Không có '$opt_tool' (tùy chọn — chỉ cần khi tải đa luồng / giải *.new.dat.br / tải Google Drive)."
+    fi
+done
+
+is_valid_elf64() {
+    [ -s "$1" ] && file "$1" 2>/dev/null | grep -qi "ELF.*x86-64"
+}
+
 echo "=== Kiểm tra & bổ sung bộ công cụ Linux x86_64 trong $BIN_DIR ==="
 
 get_gh_asset() {
@@ -80,7 +98,7 @@ fetch_url() {
 }
 
 # 1. payload-dumper-go (Linux x86_64)
-if [ ! -s "$BIN_DIR/payload-dumper-go" ]; then
+if ! is_valid_elf64 "$BIN_DIR/payload-dumper-go"; then
     echo "-> Đang tải payload-dumper-go..."
     PD_URL=$(get_gh_asset "ssut/payload-dumper-go" "linux_amd64\.tar\.gz$")
     fetch_url "$PD_URL" "$TMP_DIR/pd.tar.gz"
@@ -90,7 +108,7 @@ if [ ! -s "$BIN_DIR/payload-dumper-go" ]; then
 fi
 
 # 2. erofs-tools (extract.erofs, mkfs.erofs, dump.erofs - Linux x86_64)
-if [ ! -s "$BIN_DIR/extract.erofs" ] || [ ! -s "$BIN_DIR/mkfs.erofs" ] || [ ! -s "$BIN_DIR/dump.erofs" ]; then
+if ! is_valid_elf64 "$BIN_DIR/extract.erofs" || ! is_valid_elf64 "$BIN_DIR/mkfs.erofs" || ! is_valid_elf64 "$BIN_DIR/dump.erofs"; then
     echo "-> Đang tải erofs-tools (extract.erofs, mkfs.erofs, dump.erofs)..."
     EROFS_URL=""
     for repo in "sekaiacg/erofs-tools" "sekaiacg/erofs-utils"; do
@@ -112,13 +130,15 @@ if [ ! -s "$BIN_DIR/extract.erofs" ] || [ ! -s "$BIN_DIR/mkfs.erofs" ] || [ ! -s
         tar -xzf "$TMP_DIR/erofs.tar.gz" -C "$TMP_DIR/erofs"
     fi
     for tool in extract.erofs mkfs.erofs dump.erofs; do
-        FOUND=$(find "$TMP_DIR/erofs" -type f -name "$tool" | head -n 1 || true)
-        [ -n "$FOUND" ] && cp -f "$FOUND" "$BIN_DIR/$tool"
+        FOUND=$(find "$TMP_DIR/erofs" -type f -name "$tool" -print -quit 2>/dev/null || true)
+        if [ -n "$FOUND" ]; then
+            cp -f "$FOUND" "$BIN_DIR/$tool"
+        fi
     done
 fi
 
 # 3. simg2img (Rprop/aosp15_partition_tools - Linux x86_64)
-if [ ! -s "$BIN_DIR/simg2img" ]; then
+if ! is_valid_elf64 "$BIN_DIR/simg2img"; then
     echo "-> Đang tải simg2img..."
     if ! fetch_url "https://raw.githubusercontent.com/Rprop/aosp15_partition_tools/main/linux_glibc_x86_64/simg2img" "$BIN_DIR/simg2img" 2>/dev/null; then
         rm -rf "$TMP_DIR/ptools"
@@ -128,13 +148,14 @@ if [ ! -s "$BIN_DIR/simg2img" ]; then
 fi
 
 # 4. magiskboot (Linux x86_64 từ Magisk APK)
-if [ ! -s "$BIN_DIR/magiskboot" ]; then
+if ! is_valid_elf64 "$BIN_DIR/magiskboot"; then
     echo "-> Đang tải magiskboot từ Magisk release..."
     MAGISK_URL=$(get_gh_asset "topjohnwu/Magisk" "Magisk-v.*\.apk$")
     fetch_url "$MAGISK_URL" "$TMP_DIR/magisk.apk"
-    if unzip -l "$TMP_DIR/magisk.apk" | grep -q "lib/x86_64/libmagiskboot.so"; then
-        unzip -p "$TMP_DIR/magisk.apk" lib/x86_64/libmagiskboot.so > "$BIN_DIR/magiskboot"
+    if unzip -p "$TMP_DIR/magisk.apk" lib/x86_64/libmagiskboot.so > "$BIN_DIR/magiskboot" 2>/dev/null && [ -s "$BIN_DIR/magiskboot" ]; then
+        :
     else
+        rm -f "$BIN_DIR/magiskboot"
         echo "LỖI: Không tìm thấy lib/x86_64/libmagiskboot.so trong Magisk APK!"
         exit 1
     fi
@@ -184,7 +205,7 @@ fi
 # 8. apktool.jar (tự động tải để vá framework/services JAR hỗ trợ Android 15/16)
 if [ ! -s "$BIN_DIR/apktool.jar" ]; then
     echo "-> Đang tải apktool.jar từ iBotPeaches/Apktool..."
-    APKTOOL_URL=$(get_gh_asset "iBotPeaches/Apktool" "^apktool_.*\.jar$")
+    APKTOOL_URL=$(get_gh_asset "iBotPeaches/Apktool" "^apktool[_-].*\.jar$")
     fetch_url "$APKTOOL_URL" "$BIN_DIR/apktool.jar"
 fi
 
@@ -195,20 +216,6 @@ chmod -x \
     "$BIN_DIR/sdat2img.py" \
     "$BIN_DIR/apktool.jar" \
     "$BIN_DIR/.gitkeep" 2>/dev/null || true
-
-echo "=== Kiểm tra các công cụ hệ thống bắt buộc ==="
-for sys_tool in curl unzip file strings aapt protoc python3 java; do
-    if ! command -v "$sys_tool" >/dev/null 2>&1; then
-        echo "LỖI: Thiếu công cụ hệ thống '$sys_tool' trong PATH!"
-        echo "-> Cài nhanh trên Ubuntu/Debian: sudo apt-get install -y aria2 curl unzip file binutils brotli aapt protobuf-compiler python3-protobuf openjdk-17-jre-headless"
-        exit 1
-    fi
-done
-for opt_tool in aria2c brotli gdown; do
-    if ! command -v "$opt_tool" >/dev/null 2>&1; then
-        echo "CẢNH BÁO: Không có '$opt_tool' (tùy chọn — chỉ cần khi tải đa luồng / giải *.new.dat.br / tải Google Drive)."
-    fi
-done
 
 echo "=== Kiểm tra các tool Linux x86_64 trong bin/ ==="
 ls -lh "$BIN_DIR"

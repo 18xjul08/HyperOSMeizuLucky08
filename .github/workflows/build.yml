@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       port_url:
-        description: 'Rort ROM:'
+        description: 'Port ROM:'
         required: true
         type: string
 
@@ -30,8 +30,10 @@ jobs:
         run: |
           docker system prune -af || true
           sudo rm -rf /usr/share/dotnet /etc/mysql /etc/php /opt/ghc /opt/hostedtoolcache/CodeQL || true
-          sudo apt-get -y purge azure-cli 'ghc*' 'zulu*' hhvm 'llvm*' firefox 'google*' 'dotnet*' powershell 'mysql*' 'php*' || true
-          sudo apt-get -y autoremove --purge || true
+          for pkg in azure-cli 'ghc*' 'zulu*' hhvm 'llvm*' firefox 'google*' 'dotnet*' powershell 'mysql*' 'php*'; do
+            sudo DEBIAN_FRONTEND=noninteractive apt-get -y purge "$pkg" || true
+          done
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -y autoremove --purge || true
           sudo apt-get -y autoclean || true
           sudo apt-get clean || true
 
@@ -39,7 +41,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: 18xjul08/HyperOSMeizuLucky08
-          token: ${{ secrets.GH_TOKEN }}
+          token: ${{ secrets.GH_TOKEN || github.token }}
           lfs: true
 
 
@@ -58,14 +60,14 @@ jobs:
         run: |
           sudo ln -sf "$(command -v java)" /usr/local/bin/java
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
             aria2 curl git unzip zip p7zip-full file binutils brotli xz-utils lz4 zstd \
             aapt e2fsprogs protobuf-compiler python3 python3-pip python3-protobuf rclone
           sudo pip3 install --break-system-packages gdown
 
       - name: Build HyperOS Port ROM
         env:
-          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GH_TOKEN || github.token }}
           BASE_URL: ${{ inputs.base_url }}
           PORT_URL: ${{ inputs.port_url }}
         run: |
@@ -80,8 +82,12 @@ jobs:
           path: devices/lucky08/
 
       - name: Setup Rclone...
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          GH_REPO: ${{ secrets.GH_REPO }}
+          RCLONE_TOKEN_PATH: ${{ secrets.RCLONE_TOKEN_PATH }}
         run: |
-          sudo -E bash uploadROM.sh setup "${{ secrets.GH_TOKEN }}" "${{ secrets.GH_REPO }}" "${{ secrets.RCLONE_TOKEN_PATH }}"
+          sudo -E bash uploadROM.sh setup "$GH_TOKEN" "$GH_REPO" "$RCLONE_TOKEN_PATH"
 
       - name: Upload ROM...
         run: |

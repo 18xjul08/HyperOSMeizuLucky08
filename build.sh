@@ -22,6 +22,7 @@ DEV_DIR="$SCRIPT_DIR/devices/lucky08"
 OUT_DIR="$SCRIPT_DIR/out"
 
 ENABLE_DEBUG_PROPS="${ENABLE_DEBUG_PROPS:-true}"
+ENABLE_DEBLOAT="${ENABLE_DEBLOAT:-true}"
 PAYLOAD_COMPRESSION="${PAYLOAD_COMPRESSION:-xz}"
 PAYLOAD_XZ_PRESET="${PAYLOAD_XZ_PRESET:-2}"
 DEVICE_NAME="${DEVICE_NAME:-Lucky08}"
@@ -37,7 +38,9 @@ chmod +x \
 echo "=== [0/8] Kiểm tra & bổ sung bộ công cụ Linux x86_64 (bin/) ==="
 bash "$SCRIPT_DIR/setup_tools.sh"
 
-rm -rf "$WORKDIR" "$OUT_DIR"/*.zip "$DEV_DIR/extracted"
+trap 'sudo chown -R "$(id -u):$(id -g)" "$DEV_DIR" 2>/dev/null || true' EXIT
+
+sudo rm -rf "$WORKDIR" "$OUT_DIR"/*.zip "$DEV_DIR/extracted"
 mkdir -p \
     "$WORKDIR"/{base,base_fs,port,build,repack,payload_work,mnt} \
     "$OUT_DIR" \
@@ -230,7 +233,7 @@ detect_stock_erofs_comp() {
         for probe in "$WORKDIR/base/system.img" "$WORKDIR/base/product.img" "$WORKDIR/base/vendor.img"; do
             if [ -f "$probe" ] && [ "$(detect_img_fs "$probe")" = "erofs" ]; then
                 local OUT
-                OUT=$("$BIN_DIR/dump.erofs" "$probe" 2>/dev/null || true)
+                OUT=$("$BIN_DIR/dump.erofs" -s "$probe" 2>/dev/null || "$BIN_DIR/dump.erofs" "$probe" 2>/dev/null || true)
                 if echo "$OUT" | grep -qi "zstd"; then
                     COMP="zstd"
                     break
@@ -321,6 +324,10 @@ PYEOF
 )"
 
 if [ "$BASE_HAS_PAYLOAD" = "true" ]; then
+    if [ -z "$BASE_DUMP_LIST" ]; then
+        echo "LỖI: Không tìm thấy phân vùng Android hợp lệ trong Base ROM payload.bin!"
+        exit 1
+    fi
     echo "-> Bung các phân vùng cần thiết từ Flyme payload.bin: $BASE_DUMP_LIST"
     "$BIN_DIR/payload-dumper-go" -p "$BASE_DUMP_LIST" -o "$WORKDIR/base" "$WORKDIR/base.zip"
 elif [ "$BASE_HAS_NEW_DAT_BR" = "true" ]; then
@@ -339,21 +346,29 @@ elif [ "$BASE_HAS_NEW_DAT_BR" = "true" ]; then
         rm -f "$WORKDIR/base_br/${part}.new.dat"
     done
     for img in boot init_boot vendor_boot dtbo vbmeta vbmeta_system vbmeta_vendor; do
-        FOUND=$(find "$WORKDIR/base_br" -maxdepth 2 -type f -name "${img}.img" | head -n 1 || true)
-        [ -n "$FOUND" ] && mv -f "$FOUND" "$WORKDIR/base/${img}.img"
+        FOUND=$(find "$WORKDIR/base_br" -maxdepth 2 -type f -name "${img}.img" -print -quit 2>/dev/null || true)
+        if [ -n "$FOUND" ]; then
+            mv -f "$FOUND" "$WORKDIR/base/${img}.img"
+        fi
     done
     rm -rf "$WORKDIR/base_br"
     STOCK_KEEP_DYN=""
     for p in vendor odm vendor_dlkm odm_dlkm system_dlkm; do
-        [ -f "$WORKDIR/base/${p}.img" ] && STOCK_KEEP_DYN="$STOCK_KEEP_DYN $p"
+        if [ -f "$WORKDIR/base/${p}.img" ]; then
+            STOCK_KEEP_DYN="$STOCK_KEEP_DYN $p"
+        fi
     done
     STOCK_BOOT_KEEP=""
     for p in boot init_boot vendor_boot dtbo; do
-        [ -f "$WORKDIR/base/${p}.img" ] && STOCK_BOOT_KEEP="$STOCK_BOOT_KEEP $p"
+        if [ -f "$WORKDIR/base/${p}.img" ]; then
+            STOCK_BOOT_KEEP="$STOCK_BOOT_KEEP $p"
+        fi
     done
     STOCK_VBMETA_KEEP=""
     for p in vbmeta vbmeta_system vbmeta_vendor; do
-        [ -f "$WORKDIR/base/${p}.img" ] && STOCK_VBMETA_KEEP="$STOCK_VBMETA_KEEP $p"
+        if [ -f "$WORKDIR/base/${p}.img" ]; then
+            STOCK_VBMETA_KEEP="$STOCK_VBMETA_KEEP $p"
+        fi
     done
 else
     echo "LỖI: File Base ROM Flyme không chứa payload.bin hay *.new.dat.br!"
@@ -371,7 +386,13 @@ if [ -f "$WORKDIR/base/boot.img" ]; then
     mkdir -p "$WORKDIR/boot_inspect"
     if (cd "$WORKDIR/boot_inspect" && "$BIN_DIR/magiskboot" unpack "$WORKDIR/base/boot.img" >/dev/null 2>&1); then
         if [ -f "$WORKDIR/boot_inspect/kernel" ]; then
-            STOCK_KERNEL_VERSION=$(strings "$WORKDIR/boot_inspect/kernel" | grep -m1 "Linux version" || echo "unknown")
+            STOCK_KERNEL_VERSION=$(python3 - "$WORKDIR/boot_inspect/kernel" <<'PYEOF'
+import re, sys
+data = open(sys.argv[1], "rb").read()
+m = re.search(rb"Linux version [^\x00\r\n]{4,200}", data)
+print(m.group(0).decode("utf-8", errors="replace").strip() if m else "unknown")
+PYEOF
+)
         fi
     fi
     rm -rf "$WORKDIR/boot_inspect"
@@ -381,6 +402,10 @@ echo "-> Stock Kernel: $STOCK_KERNEL_VERSION"
 for part in vendor odm product system_ext system; do
     if [ -f "$WORKDIR/base/${part}.img" ]; then
         extract_partition_img "$WORKDIR/base/${part}.img" "$WORKDIR/base_fs"
+        # Xóa ngay các ảnh gốc không đóng vào payload để tiết kiệm dung lượng đĩa
+        if [[ "$part" == "system" || "$part" == "product" || "$part" == "system_ext" ]]; then
+            rm -f "$WORKDIR/base/${part}.img"
+        fi
     fi
 done
 
@@ -397,13 +422,14 @@ VENDOR_ANDROID_VERSION="$(get_prop_safe "$VENDOR_PROP" "ro.vendor.build.version.
 VENDOR_VNDK_VERSION="$(get_prop_safe "$VENDOR_PROP" "ro.vndk.version")"
 BOARD_PLATFORM="$(get_prop_safe "$VENDOR_PROP" "ro.board.platform")"
 
+STOCK_KERNEL_VERSION_SAFE=$(printf '%s' "$STOCK_KERNEL_VERSION" | tr -d '"$`\\')
 # Cập nhật config.env (tự động, xuất ra Artifact để theo dõi)
 cat <<EOF > "$DEV_DIR/config.env"
 # Tự động trích xuất từ Base ROM Flyme
 DEVICE_CODENAME="${DEVICE_CODENAME}"
 BASE_PRE_DEVICE="${BASE_PRE_DEVICE:-lucky08}"
 BOARD_PLATFORM="${BOARD_PLATFORM:-unknown}"
-STOCK_KERNEL_VERSION="${STOCK_KERNEL_VERSION}"
+STOCK_KERNEL_VERSION="${STOCK_KERNEL_VERSION_SAFE}"
 VENDOR_ANDROID_VERSION="${VENDOR_ANDROID_VERSION:-unknown}"
 VENDOR_API_LEVEL="${VENDOR_API_LEVEL:-unknown}"
 BOARD_API_LEVEL="${BOARD_API_LEVEL:-unknown}"
@@ -489,7 +515,7 @@ sudo python3 "$SCRIPTS_DIR/patch_rom.py" compat-check \
     --out-report "$DEV_DIR/compat_report.txt"
 sudo chown "$(id -u):$(id -g)" "$DEV_DIR/compat_report.txt"
 
-echo "=== [5/8] Chỉnh sửa ROM (mi_ext, gỡ Updater, vá VNDK, Overlay & Fixes) ==="
+echo "=== [5/8] Chỉnh sửa ROM (mi_ext, gỡ Updater, Debloat, vá VNDK, Overlay & Fixes) ==="
 # 5a. Gộp mi_ext vào product và system_ext (bao gồm fs_config, file_contexts & build.prop)
 if [ -d "$WORKDIR/build/mi_ext" ]; then
     if [ -d "$WORKDIR/build/mi_ext/product" ]; then
@@ -505,7 +531,16 @@ fi
 # 5b. BẮT BUỘC: Gỡ đúng gói com.android.updater của HyperOS (tránh máy tự tải OTA của garnet)
 sudo python3 "$SCRIPTS_DIR/patch_rom.py" remove-updater --build-dir "$WORKDIR/build"
 
-# 5c. Vá VNDK APEX & VINTF manifest nếu Vendor cần VNDK 33/34
+# 5c. Debloat app rác HyperOS CN theo danh sách devices/lucky08/debloat.txt
+if [ "$ENABLE_DEBLOAT" = "true" ] && [ -f "$DEV_DIR/debloat.txt" ]; then
+    sudo python3 "$SCRIPTS_DIR/patch_rom.py" debloat \
+        --build-dir "$WORKDIR/build" \
+        --list-file "$DEV_DIR/debloat.txt" \
+        --report "$DEV_DIR/compat_report.txt"
+    sudo chown "$(id -u):$(id -g)" "$DEV_DIR/compat_report.txt" 2>/dev/null || true
+fi
+
+# 5d. Vá VNDK APEX & VINTF manifest nếu Vendor cần VNDK 33/34
 sudo python3 "$SCRIPTS_DIR/patch_rom.py" patch-vndk \
     --stock-fs "$WORKDIR/base_fs" \
     --build-dir "$WORKDIR/build" \
@@ -515,20 +550,24 @@ sudo python3 "$SCRIPTS_DIR/patch_rom.py" patch-vndk \
 # Dọn sạch base_fs sau khi xong compat-check và patch-vndk để giải phóng dung lượng
 sudo rm -rf "$WORKDIR/base_fs"
 
-# 5d. Áp dụng build.prop (LCD density nếu cấu hình + bật USB debugging sớm mặc định)
+# 5e. Áp dụng build.prop (LCD density nếu cấu hình + bật USB debugging sớm mặc định)
 PROP_ARGS=(--build-dir "$WORKDIR/build")
-[ -n "${LCD_DENSITY:-}" ] && PROP_ARGS+=(--lcd-density "$LCD_DENSITY")
-[ "$ENABLE_DEBUG_PROPS" = "true" ] && PROP_ARGS+=(--debug-props)
+if [ -n "${LCD_DENSITY:-}" ]; then
+    PROP_ARGS+=(--lcd-density "$LCD_DENSITY")
+fi
+if [ "$ENABLE_DEBUG_PROPS" = "true" ]; then
+    PROP_ARGS+=(--debug-props)
+fi
 sudo python3 "$SCRIPTS_DIR/patch_rom.py" apply-props "${PROP_ARGS[@]}"
 
-# 5e. Vá Framework tương thích HyperOS (apktool) & cấu hình device_features cho Lucky 08
+# 5f. Vá Framework tương thích HyperOS (apktool) & cấu hình device_features cho Lucky 08
 sudo env "PATH=$PATH" python3 "$SCRIPTS_DIR/patch_framework.py" \
     --build-dir "$WORKDIR/build" \
     --apktool "$BIN_DIR/apktool.jar" \
     --report "$DEV_DIR/compat_report.txt"
 sudo chown "$(id -u):$(id -g)" "$DEV_DIR/compat_report.txt" 2>/dev/null || true
 
-# 5f. Bê Camera gốc Meizu vào /product và gỡ MiuiCamera không tương thích
+# 5g. Bê Camera gốc Meizu vào /product và gỡ MiuiCamera không tương thích
 if [ -d "$WORKDIR/meizu_camera" ]; then
     sudo python3 "$SCRIPTS_DIR/patch_rom.py" install-meizu-camera \
         --stage-dir "$WORKDIR/meizu_camera" \
@@ -538,7 +577,7 @@ if [ -d "$WORKDIR/meizu_camera" ]; then
     sudo rm -rf "$WORKDIR/meizu_camera"
 fi
 
-# 5g. Áp dụng Overlay phần cứng (extracted trước, overlay người dùng tùy chỉnh ghi đè sau)
+# 5h. Áp dụng Overlay phần cứng (extracted trước, overlay người dùng tùy chỉnh ghi đè sau)
 sudo mkdir -p "$WORKDIR/build/product/overlay"
 if [ -d "$DEV_DIR/extracted/overlay" ]; then
     sudo find "$DEV_DIR/extracted/overlay" -maxdepth 2 -type f -name "*.apk" \
@@ -549,15 +588,15 @@ if [ -d "$DEV_DIR/overlay" ]; then
         -exec cp -f {} "$WORKDIR/build/product/overlay/" \;
 fi
 
-# 5h. Áp dụng DisplayConfig từ Stock (nếu người dùng chưa cung cấp bản tùy chỉnh trong fixes/)
-if [ -d "$DEV_DIR/extracted/displayconfig" ] && [ -n "$(find "$DEV_DIR/extracted/displayconfig" -type f 2>/dev/null | head -n 1)" ]; then
+# 5i. Áp dụng DisplayConfig từ Stock (nếu người dùng chưa cung cấp bản tùy chỉnh trong fixes/)
+if [ -d "$DEV_DIR/extracted/displayconfig" ] && [ -n "$(find "$DEV_DIR/extracted/displayconfig" -type f -print -quit 2>/dev/null)" ]; then
     if [ ! -d "$DEV_DIR/fixes/product/etc/displayconfig" ]; then
         sudo mkdir -p "$WORKDIR/build/product/etc/displayconfig"
         sudo cp -a "$DEV_DIR/extracted/displayconfig/." "$WORKDIR/build/product/etc/displayconfig/"
     fi
 fi
 
-# 5i. Áp dụng các bản vá tùy chỉnh của người dùng trong devices/lucky08/fixes/
+# 5j. Áp dụng các bản vá tùy chỉnh của người dùng trong devices/lucky08/fixes/
 if [ -d "$DEV_DIR/fixes" ]; then
     for sub in system system_ext product; do
         if [ -d "$DEV_DIR/fixes/$sub" ] && [ -d "$WORKDIR/build/$sub" ]; then
@@ -595,7 +634,16 @@ sudo rm -rf "$WORKDIR/build"
 show_disk
 
 echo "=== [7/8] Chuẩn bị phân vùng Stock (Vendor/ODM/DLKM/Boot), vá vendor_boot & vbmeta ==="
-PAYLOAD_PARTITIONS=("system" "system_ext" "product")
+PAYLOAD_PARTITIONS=()
+for part in system system_ext product; do
+    if [ -f "$WORKDIR/repack/${part}.img" ]; then
+        PAYLOAD_PARTITIONS+=("$part")
+    fi
+done
+if [ ${#PAYLOAD_PARTITIONS[@]} -eq 0 ]; then
+    echo "LỖI: Không có phân vùng Donor (system/system_ext/product) nào được đóng gói!"
+    exit 1
+fi
 
 for part in $STOCK_KEEP_DYN; do
     if [ -f "$WORKDIR/base/${part}.img" ]; then
@@ -605,7 +653,9 @@ for part in $STOCK_KEEP_DYN; do
 done
 
 HAVE_VENDOR_BOOT=false
-[ -f "$WORKDIR/base/vendor_boot.img" ] && HAVE_VENDOR_BOOT=true
+if [ -f "$WORKDIR/base/vendor_boot.img" ]; then
+    HAVE_VENDOR_BOOT=true
+fi
 
 for part in $STOCK_BOOT_KEEP; do
     if [ -f "$WORKDIR/base/${part}.img" ]; then
@@ -640,7 +690,9 @@ for part in $STOCK_VBMETA_KEEP; do
             --input "$WORKDIR/base/${part}.img" \
             --output "$WORKDIR/repack/${part}.img"
         PAYLOAD_PARTITIONS+=("$part")
-        [ "$part" = "vbmeta" ] && HAVE_VBMETA=true
+        if [ "$part" = "vbmeta" ]; then
+            HAVE_VBMETA=true
+        fi
     fi
 done
 if [ "$HAVE_VBMETA" = "false" ]; then
@@ -684,7 +736,7 @@ python3 "$SCRIPTS_DIR/build_payload.py" build \
 echo "=== Xác thực file ZIP & payload.bin bằng payload-dumper-go ==="
 "$BIN_DIR/payload-dumper-go" -l "$OUTPUT_ZIP_PATH"
 
-rm -rf "$WORKDIR"
+sudo rm -rf "$WORKDIR"
 echo "================================================================="
 echo "HOÀN TẤT!"
 echo "File thành phẩm : $OUTPUT_ZIP_PATH"

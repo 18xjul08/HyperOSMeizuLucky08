@@ -28,6 +28,9 @@ install_conf_file() {
     cp -f "$SRC" "$PRIMARY_CONF"
     chmod 600 "$PRIMARY_CONF"
     if [ "$(id -u)" -eq 0 ] && [ "$PRIMARY_CONF" != "$ROOT_CONF" ]; then
+        if [ -n "${SUDO_UID:-}" ] && [ -n "${SUDO_GID:-}" ]; then
+            chown "$SUDO_UID:$SUDO_GID" "$(dirname "$PRIMARY_CONF")" "$PRIMARY_CONF" 2>/dev/null || true
+        fi
         mkdir -p "$(dirname "$ROOT_CONF")"
         cp -f "$SRC" "$ROOT_CONF"
         chmod 600 "$ROOT_CONF"
@@ -82,12 +85,18 @@ repo_clean = re.sub(r"\.git$", "", repo_clean)
 path_clean = token_path.lstrip("/")
 
 def maybe_decode_conf(raw: bytes) -> bytes:
-    text = raw.decode("utf-8", errors="replace").strip()
+    text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n").strip()
     if re.search(r"^\[[^\]]+\]", text, re.MULTILINE):
         return (text + "\n").encode("utf-8")
     # Hỗ trợ trường hợp file trên repo lưu dạng base64 của rclone.conf
     try:
-        decoded = base64.b64decode(text, validate=True).decode("utf-8", errors="strict").strip()
+        decoded = (
+            base64.b64decode(text, validate=True)
+            .decode("utf-8", errors="strict")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .strip()
+        )
         if re.search(r"^\[[^\]]+\]", decoded, re.MULTILINE):
             return (decoded + "\n").encode("utf-8")
     except Exception:
@@ -154,6 +163,13 @@ elif repo_clean and path_clean:
                 break
             except Exception:
                 continue
+
+# 5. Fallback: nếu token_path là chuỗi base64 của rclone.conf truyền trực tiếp (không có GH_REPO)
+elif token_path:
+    decoded_try = maybe_decode_conf(token_path.encode("utf-8"))
+    if re.search(rb"^\[[^\]]+\]", decoded_try, re.MULTILINE):
+        raw_bytes = decoded_try
+        source_mode = "inline_base64"
 
 if not raw_bytes or not raw_bytes.strip():
     sys.stderr.write(
@@ -288,7 +304,7 @@ cmd_upload() {
     local REMOTES
     REMOTES=$(rclone --config "$ACTIVE_CONF" listremotes)
     local FIRST_REMOTE
-    FIRST_REMOTE=$(printf '%s\n' "$REMOTES" | head -n 1)
+    FIRST_REMOTE=$(printf '%s\n' "$REMOTES" | awk 'NR==1{print}')
 
     if [ -z "$FIRST_REMOTE" ]; then
         echo "LỖI: Không tìm thấy remote nào trong $ACTIVE_CONF!"
@@ -299,7 +315,7 @@ cmd_upload() {
     if [[ "$REQUESTED_DEST" == *:* ]]; then
         local REQ_REMOTE="${REQUESTED_DEST%%:*}:"
         local REQ_PATH="${REQUESTED_DEST#*:}"
-        if printf '%s\n' "$REMOTES" | grep -qxF "$REQ_REMOTE"; then
+        if printf '%s\n' "$REMOTES" | grep -xF "$REQ_REMOTE" >/dev/null; then
             FINAL_DEST="${REQ_REMOTE}${REQ_PATH}"
         else
             echo "-> Remote '${REQ_REMOTE}' không có trong rclone.conf, tự động chuyển sang '${FIRST_REMOTE}'."
@@ -335,6 +351,7 @@ cmd_upload() {
     done
 
     sync_refreshed_token_if_changed "$ACTIVE_CONF"
+    rm -f "$STATE_FILE"
     echo "=== Upload ROM thành công! ==="
 }
 

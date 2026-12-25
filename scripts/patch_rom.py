@@ -5,6 +5,7 @@ Helper utilities for HyperOS -> Meizu Lucky 08 porting pipeline:
 - compat-check:   Verify platform, kernel, VNDK, SELinux mapping, and VINTF HAL compatibility
 - merge-mi-ext:   Merge mi_ext fs_config, file_contexts, and build.prop into product & system_ext
 - remove-updater: Remove ONLY com.android.updater APK package (prevent accidental garnet OTA)
+- debloat:        Remove HyperOS bloatware listed in devices/lucky08/debloat.txt (folder or package name)
 - patch-vndk:     Copy required stock VNDK APEX & inject <vendor-ndk> into system_ext VINTF manifest
 - apply-props:    Apply optional LCD density & debug props cleanly
 - sync-fs-meta:   Reconcile fs_config & file_contexts for all added/modified files before mkfs.erofs
@@ -389,6 +390,8 @@ def cmd_remove_updater(args):
         build_dir / "system_ext" / "app",
         build_dir / "product" / "priv-app",
         build_dir / "product" / "app",
+        build_dir / "product" / "pangu" / "system" / "priv-app",
+        build_dir / "product" / "pangu" / "system" / "app",
     ]
 
     candidate_apks: List[Path] = []
@@ -424,6 +427,169 @@ def cmd_remove_updater(args):
         print(f"[remove-updater] Không tìm thấy gói {target_pkg} (có thể đã được gỡ trước đó).")
     else:
         print(f"[remove-updater] Đã gỡ an toàn {len(removed)} thư mục chứa {target_pkg}.")
+
+
+def _dir_size_bytes(path: Path) -> int:
+    if path.is_file():
+        return path.stat().st_size
+    total = 0
+    for root, _, files in os.walk(path):
+        for fn in files:
+            fp = Path(root) / fn
+            try:
+                if not fp.is_symlink():
+                    total += fp.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def cmd_debloat(args):
+    """
+    Remove HyperOS bloatware defined in a text list (devices/lucky08/debloat.txt).
+    Each non-comment line can be either:
+      - An app directory name (matched case-insensitively across app/, priv-app/, data-app/)
+      - An Android package name containing '.' (matched via aapt across APKs)
+    Protected core system apps/packages are hard-blocked to prevent bootloops.
+    """
+    build_dir = Path(args.build_dir)
+    list_file = Path(args.list_file)
+    if not list_file.is_file():
+        print(f"[debloat] Không tìm thấy file danh sách {list_file}, bỏ qua.")
+        return
+
+    dir_targets: Set[str] = set()
+    pkg_targets: Set[str] = set()
+    for raw in list_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if "." in line and "/" not in line:
+            pkg_targets.add(line)
+        else:
+            dir_targets.add(line.strip("/").lower())
+
+    if not dir_targets and not pkg_targets:
+        print(f"[debloat] Danh sách {list_file.name} trống, bỏ qua.")
+        return
+
+    protected_dirs = {
+        "systemui",
+        "miuisystemui",
+        "settings",
+        "miuihome",
+        "securitycenter",
+        "authmanager",
+        "powerkeeper",
+        "guardprovider",
+        "telephonyprovider",
+        "teleservice",
+        "telecom",
+        "incallui",
+        "contacts",
+        "mms",
+        "mediaprovider",
+        "downloadprovider",
+        "meizucamera",
+        "camera",
+        "framework-res",
+    }
+    protected_pkgs = {
+        "android",
+        "com.android.systemui",
+        "com.android.settings",
+        "com.miui.home",
+        "com.miui.securitycenter",
+        "com.miui.powerkeeper",
+        "com.lbe.security.miui",
+        "com.android.phone",
+        "com.android.server.telecom",
+        "com.android.incallui",
+        "com.android.mms",
+        "com.android.contacts",
+        "com.android.providers.media",
+        "com.android.providers.media.module",
+        "com.android.providers.downloads",
+        "com.meizu.media.camera",
+    }
+
+    blocked_dirs = dir_targets & protected_dirs
+    blocked_pkgs = pkg_targets & protected_pkgs
+    if blocked_dirs or blocked_pkgs:
+        print(f"[debloat] CẢNH BÁO: Bỏ qua mục hệ thống được bảo vệ: {sorted(blocked_dirs | blocked_pkgs)}")
+        dir_targets -= protected_dirs
+        pkg_targets -= protected_pkgs
+
+    search_roots = [
+        build_dir / "system" / "system" / "priv-app",
+        build_dir / "system" / "system" / "app",
+        build_dir / "system" / "system" / "data-app",
+        build_dir / "system" / "priv-app",
+        build_dir / "system" / "app",
+        build_dir / "system" / "data-app",
+        build_dir / "system_ext" / "priv-app",
+        build_dir / "system_ext" / "app",
+        build_dir / "system_ext" / "data-app",
+        build_dir / "product" / "priv-app",
+        build_dir / "product" / "app",
+        build_dir / "product" / "data-app",
+        build_dir / "product" / "pangu" / "system" / "priv-app",
+        build_dir / "product" / "pangu" / "system" / "app",
+        build_dir / "product" / "pangu" / "system" / "data-app",
+    ]
+
+    removed_entries: List[str] = []
+    freed_bytes = 0
+
+    # 1. Xóa theo tên thư mục (nhanh)
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        for child in sorted(root.iterdir()):
+            if child.name.lower() in dir_targets:
+                sz = _dir_size_bytes(child)
+                rel = str(child.relative_to(build_dir))
+                if child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    child.unlink(missing_ok=True)
+                freed_bytes += sz
+                removed_entries.append(f"{rel} (dir)")
+                print(f"   - [debloat] Xóa thư mục: {rel} ({sz / (1024 * 1024):.1f} MB)")
+
+    # 2. Xóa theo tên gói Android (quét chính xác qua aapt)
+    if pkg_targets:
+        for root in search_roots:
+            if not root.is_dir():
+                continue
+            for apk in sorted(root.rglob("*.apk")):
+                if not apk.exists():
+                    continue
+                pkg = _get_apk_package_name(apk)
+                if not pkg or pkg not in pkg_targets or pkg in protected_pkgs:
+                    continue
+                target_path = apk.parent if apk.parent != root else apk
+                if target_path.name.lower() in protected_dirs:
+                    print(f"   ! [debloat] Bỏ qua thư mục được bảo vệ: {target_path.relative_to(build_dir)}")
+                    continue
+                sz = _dir_size_bytes(target_path)
+                rel = str(target_path.relative_to(build_dir))
+                if target_path.is_dir():
+                    shutil.rmtree(target_path, ignore_errors=True)
+                else:
+                    target_path.unlink(missing_ok=True)
+                freed_bytes += sz
+                removed_entries.append(f"{rel} ({pkg})")
+                print(f"   - [debloat] Xóa gói {pkg}: {rel} ({sz / (1024 * 1024):.1f} MB)")
+
+    freed_mb = freed_bytes / (1024 * 1024)
+    print(f"[debloat] Hoàn tất: đã gỡ {len(removed_entries)} mục, giải phóng ~{freed_mb:.1f} MB.")
+    report_lines = [
+        "",
+        f"=== Debloat ({list_file.name}) ===",
+        f"Tổng số mục đã gỡ : {len(removed_entries)} (~{freed_mb:.1f} MB)",
+    ] + [f"- {item}" for item in removed_entries]
+    _append_report(args.report, report_lines)
 
 
 def cmd_patch_vndk(args):
@@ -804,7 +970,7 @@ def cmd_patch_vendor_boot(args):
             raw_bc = bc_file.read_bytes()
             # Ensure it is a printable text bootconfig (not binary extra blob)
             try:
-                text_bc = raw_bc.decode("utf-8")
+                text_bc = raw_bc.decode("utf-8").rstrip("\x00")
             except UnicodeDecodeError:
                 continue
             if bc_name == "extra" and "androidboot." not in text_bc:
@@ -1194,6 +1360,12 @@ def main():
     p_upd = sub.add_parser("remove-updater")
     p_upd.add_argument("--build-dir", required=True)
     p_upd.set_defaults(func=cmd_remove_updater)
+
+    p_deb = sub.add_parser("debloat")
+    p_deb.add_argument("--build-dir", required=True)
+    p_deb.add_argument("--list-file", required=True)
+    p_deb.add_argument("--report", default="")
+    p_deb.set_defaults(func=cmd_debloat)
 
     p_vndk = sub.add_parser("patch-vndk")
     p_vndk.add_argument("--stock-fs", required=True)
